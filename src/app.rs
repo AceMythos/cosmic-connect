@@ -8,7 +8,7 @@ use cosmic::app::Core;
 use cosmic::cctk::sctk::shell::wlr_layer::{Anchor, KeyboardInteractivity, Layer};
 use cosmic::cosmic_config::{Config as CosmicConfig, ConfigGet, ConfigSet};
 use cosmic::iced::animation::{Animation, Easing};
-use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit, LineHeight};
+use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit, LineHeight, Wrapping};
 use cosmic::iced::core::Alignment;
 use cosmic::iced::gradient;
 use cosmic::iced::platform_specific::runtime::wayland::layer_surface::{
@@ -237,7 +237,8 @@ pub enum Message {
     ShareTextChanged(String, String),
     ShareUrlChanged(String, String),
     ChooseFile(String),
-    FileChooserFinished(String, Result<String, String>),
+    ChooseFolder(String),
+    FileChooserFinished(String, Result<ActionType, String>),
     DiscoverDevices,
     RefreshNotifications(String),
     NotificationsLoaded(String, Vec<Notification>),
@@ -1746,9 +1747,12 @@ impl CosmicConnect {
             ShareKind::File => {
                 body = body.push(crate::widgets::list_row(
                     "document-send-symbolic",
-                    "Choose a file…",
+                    "Choose files to send…",
                     Message::ChooseFile(device.id.clone()),
                 ));
+                body = body.push(text::caption("PC folders: allow this device to read, write and delete files, including subfolders.").size(SIZE_CAPTION))
+                    .push(crate::widgets::list_row("folder-open-symbolic", "Allow access to a folder…", Message::ChooseFolder(device.id.clone())))
+                    .push(crate::widgets::list_row("changes-prevent-symbolic", "Revoke all PC folder access", Message::PerformAction(device.id.clone(), ActionType::RevokeFolders)));
             }
         }
 
@@ -3604,13 +3608,13 @@ impl CosmicConnect {
                 .size(14.5)
                 .line_height(LineHeight::Absolute(17.0.into()))
                 .wrapping(Wrapping::None)
-                .ellipsize(Ellipsize::End)
+                .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
                 .class(theme::Text::Color(Color::from_rgb(0.97, 0.98, 1.0))),
             text::text(truncate_text(subtitle.trim(), 52))
                 .size(11.5)
                 .line_height(LineHeight::Absolute(14.0.into()))
                 .wrapping(Wrapping::None)
-                .ellipsize(Ellipsize::End)
+                .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
                 .class(theme::Text::Color(Color::from_rgb(0.70, 0.74, 0.82))),
         ]
         .spacing(1);
@@ -3659,7 +3663,7 @@ impl CosmicConnect {
                     .size(11.0)
                     .line_height(LineHeight::Absolute(14.0.into()))
                     .wrapping(Wrapping::None)
-                    .ellipsize(Ellipsize::End)
+                    .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
                     .class(theme::Text::Color(Color::from_rgb(0.78, 0.81, 0.88))),
             );
         }
@@ -4104,23 +4108,20 @@ impl cosmic::Application for CosmicConnect {
             Message::ShareUrlChanged(device_id, value) => {
                 self.draft_mut(&device_id).share_url = value;
             }
+            Message::ChooseFolder(device_id) => {
+                return Task::perform(pick_files(true), move |result| {
+                    Message::FileChooserFinished(device_id, result)
+                }).map(cosmic::Action::App);
+            }
             Message::ChooseFile(device_id) => {
                 let device_id_for_task = device_id.clone();
-                return Task::perform(async move { pick_file_path().await }, move |result| {
+                return Task::perform(pick_files(false), move |result| {
                     Message::FileChooserFinished(device_id_for_task, result)
                 })
                 .map(cosmic::Action::App);
             }
             Message::FileChooserFinished(device_id, result) => match result {
-                Ok(path) => {
-                    let did = device_id.clone();
-                    let fname = path.rsplit('/').next().unwrap_or(&path).to_string();
-                    self.set_status(&device_id, format!("Sending {fname}…"), false);
-                    return Task::perform(async move {}, move |_| {
-                        Message::PerformAction(did, ActionType::SendFile(path))
-                    })
-                    .map(cosmic::Action::App);
-                }
+                Ok(action) => return self.update(Message::PerformAction(device_id, action)),
                 Err(error) => {
                     if error.to_lowercase().contains("cancel") {
                         let draft = self.draft_mut(&device_id);
@@ -4181,14 +4182,6 @@ impl cosmic::Application for CosmicConnect {
                 let was_unpair = matches!(&action, ActionType::Unpair);
                 let quiet = is_quiet_action(&action);
                 let action_label = action.label().to_string();
-                let fname = if let ActionType::SendFile(path) = &action {
-                    path.rsplit('/')
-                        .next()
-                        .map(|s| s.to_string())
-                        .unwrap_or_default()
-                } else {
-                    String::new()
-                };
                 match &result {
                     Ok(message) => log::info!(
                         "Action '{action_label}' on '{device_name}' succeeded: {message}"
@@ -4239,20 +4232,9 @@ impl cosmic::Application for CosmicConnect {
                 }
 
                 let notif_msg = match &result {
-                    Ok(_) => {
-                        if fname.is_empty() {
-                            format!("{action_label} sent successfully")
-                        } else {
-                            format!("{fname} sent successfully")
-                        }
-                    }
-                    Err(e) => {
-                        if fname.is_empty() {
-                            format!("{action_label} failed: {e}")
-                        } else {
-                            format!("{fname} failed: {e}")
-                        }
-                    }
+                    Ok(message) if matches!(action, ActionType::SendFiles(..) | ActionType::ApproveFolder(_) | ActionType::RevokeFolders) => message.clone(),
+                    Ok(_) => format!("{action_label} sent successfully"),
+                    Err(e) => format!("{action_label} failed: {e}"),
                 };
                 return Task::perform(
                     async move {
@@ -6236,10 +6218,12 @@ impl NotificationActionState {
     }
 }
 
-async fn pick_file_path() -> Result<String, String> {
+async fn pick_files(folder: bool) -> Result<ActionType, String> {
     let response = SelectedFiles::open_file()
-        .title("Choose a file to send")
-        .accept_label("Send")
+        .title(if folder { "Allow phone to read, write and delete in this folder" } else { "Choose files to send" })
+        .accept_label(if folder { "Allow access" } else { "Send" })
+        .multiple(!folder)
+        .directory(folder)
         .modal(true)
         .send()
         .await
@@ -6247,11 +6231,25 @@ async fn pick_file_path() -> Result<String, String> {
         .response()
         .map_err(|e| e.to_string())?;
 
-    response
-        .uris()
-        .first()
-        .map(|uri| uri.to_string())
-        .ok_or_else(|| "No file selected".to_string())
+    let uris = response.uris();
+    if uris.is_empty() {
+        return Err("Selection cancelled".into());
+    }
+    let mut size = 0;
+    for uri in uris {
+        let path = uri.to_file_path().map_err(|_| "Choose local files only")?;
+        if folder {
+            let path = path.to_str().filter(|s| !s.is_empty()).ok_or("Invalid folder")?;
+            return Ok(ActionType::ApproveFolder(path.into()));
+        }
+        let meta = path.metadata().map_err(|e| e.to_string())?;
+        if !meta.is_file() {
+            return Err("Select regular files only".into());
+        }
+        size += meta.len();
+    }
+    let label = format!("{} file{} · {}", uris.len(), if uris.len() == 1 { "" } else { "s" }, format_bytes(size));
+    Ok(ActionType::SendFiles(uris.iter().map(ToString::to_string).collect(), label))
 }
 
 #[cfg(test)]

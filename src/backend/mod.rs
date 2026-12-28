@@ -176,7 +176,11 @@ impl KdeConnectBackend {
             .plugin_proxy(id, "battery", "org.kde.kdeconnect.device.battery")
             .await
             .ok()?;
-        let charge = proxy.get_property("charge").await.ok()?;
+        let charge: i32 = proxy.get_property("charge").await.ok()?;
+        // KDE Connect reports -1 until the first battery update after connecting.
+        if !(0..=100).contains(&charge) {
+            return None;
+        }
 
         Some(BatteryInfo {
             charge,
@@ -278,27 +282,70 @@ impl KdeConnectBackend {
         Ok(())
     }
 
-    pub async fn share_file(&self, id: &str, file: &str) -> Result<()> {
+    pub async fn share_files(&self, id: &str, files: &[String]) -> Result<()> {
         let p = Self::plugin_path(id, "share");
         self.conn.call_method(
             Some(KDE_CONNECT_SERVICE), p.as_str(),
-            Some("org.kde.kdeconnect.device.share"), "openFile", &(file,),
+            Some("org.kde.kdeconnect.device.share"), "shareUrls", &(files,),
         ).await?;
         Ok(())
     }
 
     pub async fn browse_files(&self, id: &str) -> Result<String> {
+        let mount = match self.phone_directory(id).await {
+            Ok(path) => path,
+            Err(zbus::Error::Failure(_)) => {
+                let p = Self::plugin_path(id, "sftp");
+                self.conn.call_method(
+                    Some(KDE_CONNECT_SERVICE), p.as_str(),
+                    Some("org.kde.kdeconnect.device.sftp"), "unmount", &(),
+                ).await?;
+                self.phone_directory(id).await?
+            }
+            Err(e) => return Err(e),
+        };
+        std::process::Command::new("xdg-open").arg(mount).spawn()
+            .map_err(|e| zbus::Error::Failure(e.to_string()))
+            .map(|mut child| { std::thread::spawn(move || child.wait()); })?;
+        Ok("Opened device files".into())
+    }
+
+    async fn phone_directory(&self, id: &str) -> Result<String> {
         let p = Self::plugin_path(id, "sftp");
 
         let result = self.conn.call_method(
             Some(KDE_CONNECT_SERVICE), p.as_str(),
-            Some("org.kde.kdeconnect.device.sftp"), "startBrowsing", &(),
+            Some("org.kde.kdeconnect.device.sftp"), "mountAndWait", &(),
         ).await?;
 
         let started: bool = result.body().deserialize()?;
 
         if started {
-            Ok("Opened device files".into())
+            let mount: String = self.conn.call_method(
+                Some(KDE_CONNECT_SERVICE), p.as_str(),
+                Some("org.kde.kdeconnect.device.sftp"), "mountPoint", &(),
+            ).await?.body().deserialize()?;
+            if !std::path::Path::new(&mount).is_absolute() {
+                return Err(zbus::Error::Failure("Invalid device mount".into()));
+            }
+            let dirs: HashMap<String, zvariant::OwnedValue> = self.conn.call_method(
+                Some(KDE_CONNECT_SERVICE), p.as_str(),
+                Some("org.kde.kdeconnect.device.sftp"), "getDirectories", &(),
+            ).await?.body().deserialize()?;
+            let mut paths: Vec<_> = dirs.into_keys().filter(|dir| {
+                let path = std::path::Path::new(dir);
+                path.starts_with(&mount) && !path.components().any(|c| c == std::path::Component::ParentDir)
+            }).collect();
+            paths.sort_by_key(|s| (!s.ends_with("/storage/emulated/0"), s.len()));
+            paths.push(mount.clone());
+            tokio::task::spawn_blocking(move || {
+                for path in paths {
+                    if std::fs::read_dir(&path).and_then(|mut d| d.next().transpose()).is_ok() {
+                        return Ok(path);
+                    }
+                }
+                Err(zbus::Error::Failure("Phone storage inaccessible. Check file permissions on the phone.".into()))
+            }).await.map_err(|e| zbus::Error::Failure(e.to_string()))?
         } else {
             let error: String = self.conn.call_method(
                 Some(KDE_CONNECT_SERVICE), p.as_str(),
@@ -483,9 +530,24 @@ impl KdeConnectBackend {
                 self.share_url(device_id, url).await?;
                 Ok("URL shared".into())
             }
-            ActionType::SendFile(file) => {
-                self.share_file(device_id, file).await?;
-                Ok("File shared".into())
+            ActionType::SendFiles(files, label) => {
+                self.share_files(device_id, files).await?;
+                Ok(format!("Queued {label}"))
+            }
+            ActionType::ApproveFolder(_) | ActionType::RevokeFolders => {
+                let path = Self::plugin_path(device_id, "share");
+                let folder = match action {
+                    ActionType::ApproveFolder(path) => path.as_str(),
+                    _ => "",
+                };
+                let message: String = self.conn.call_method(
+                    Some(KDE_CONNECT_SERVICE), path.as_str(),
+                    Some("org.kde.kdeconnect.device.share"), "setPcFolder", &(folder,),
+                ).await?.body().deserialize()?;
+                if let Some(error) = message.strip_prefix("Error: ") {
+                    return Err(zbus::Error::Failure(error.into()));
+                }
+                Ok(message)
             }
             ActionType::BrowseFiles => {
                 self.browse_files(device_id).await
