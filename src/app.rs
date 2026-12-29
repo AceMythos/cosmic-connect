@@ -150,6 +150,7 @@ struct IslandCard<'a> {
 
 #[derive(Default)]
 struct DeviceDraft {
+    last_call: Option<(Instant, String)>,
     share_text: String,
     share_url: String,
     status: Option<String>,
@@ -203,6 +204,7 @@ impl DeviceDraft {
 
 #[derive(Default)]
 pub struct CosmicConnect {
+    clipboard_preview: bool,
     core: Core,
     popup: Option<Id>,
     devices: Vec<Device>,
@@ -270,6 +272,9 @@ pub enum Message {
     HelperWindowOpened(Id),
     BackendReady(Arc<KdeConnectBackend>),
     Poll,
+    SetClipboardPreview(bool),
+    Call(String, String, String),
+    OpenSms(String),
     ConnectivityChanged(String),
     PollFailed(String),
     DevicesUpdated(Vec<Device>, Vec<String>, bool, String),
@@ -933,6 +938,10 @@ impl CosmicConnect {
         container(
             column![
                 settings::item(
+                    "Show clipboard text in alerts",
+                    toggler(self.clipboard_preview).on_toggle(Message::SetClipboardPreview),
+                ),
+                settings::item(
                     "Compact panel",
                     toggler(self.compact_panel).on_toggle(Message::SetCompactPanel),
                 ),
@@ -1205,6 +1214,9 @@ impl CosmicConnect {
                 false,
             ));
         }
+        if device.is_paired && device.is_reachable && device.loaded_plugins.iter().any(|p| p == "kdeconnect_sms") {
+            actions.push(("mail-message-new-symbolic", "Messages", Message::OpenSms(device.id.clone()), false));
+        }
         if device.pair_state == 0 && !device.is_paired {
             actions.push((
                 "insert-link-symbolic",
@@ -1243,7 +1255,12 @@ impl CosmicConnect {
             column::with_children(rows).spacing(6).into()
         };
 
-        column![crate::widgets::section_header("Actions"), body]
+        let mut content = column![crate::widgets::section_header("Actions")];
+        if let Some((_, label)) = self.drafts.get(&device.id).and_then(|d| d.last_call.as_ref())
+            .filter(|(at, _)| at.elapsed() < Duration::from_secs(60)) {
+            content = content.push(text::caption(label.clone()).size(SIZE_CAPTION));
+        }
+        content.push(body)
             .spacing(4)
             .into()
     }
@@ -3851,6 +3868,8 @@ impl cosmic::Application for CosmicConnect {
         let app = Self {
             core,
             compact_panel: load_compact_panel(),
+            clipboard_preview: CosmicConfig::new(ID, CONFIG_VERSION).ok()
+                .and_then(|c| c.get::<bool>("clipboard_preview").ok()).unwrap_or(false),
             island_enabled: load_island_enabled(),
             desktop_live_alerts: None,
             helper_mode,
@@ -5007,6 +5026,41 @@ impl cosmic::Application for CosmicConnect {
                     .map(cosmic::Action::App);
                 }
             }
+            Message::SetClipboardPreview(enabled) => {
+                self.clipboard_preview = enabled;
+                if let Ok(c) = CosmicConfig::new(ID, CONFIG_VERSION) {
+                    if let Err(e) = c.set("clipboard_preview", enabled) {
+                        log::warn!("Could not save clipboard preview preference: {e}");
+                    }
+                }
+            }
+            Message::Call(id, event, caller) => {
+                // The daemon already posts a desktop alert with the mute action.
+                if self.devices.iter().any(|d| d.id == id && d.is_paired && d.is_reachable) {
+                    let label = match event.as_str() {
+                        "callReceived" => "Incoming call from",
+                        "missedCall" => "Missed call from",
+                        _ => return Task::none(),
+                    };
+                    self.draft_mut(&id).last_call = Some((Instant::now(),
+                        format!("{label} {}", truncate_text(&caller, 30))));
+                }
+            }
+            Message::OpenSms(id) => {
+                if !self.devices.iter().any(|d| d.id == id && d.is_paired && d.is_reachable
+                    && d.loaded_plugins.iter().any(|p| p == "kdeconnect_sms")) {
+                    self.set_status(&id, "Phone messaging is unavailable", true);
+                    return Task::none();
+                }
+                if let Some(backend) = self.backend.clone() {
+                    return Task::perform(async move {
+                        match backend.open_sms(&id).await {
+                            Ok(()) => Message::NoOp,
+                            Err(e) => Message::BackendError(format!("Open Messages: {e}")),
+                        }
+                    }, |m| m).map(cosmic::Action::App);
+                }
+            }
             Message::ClipboardReceived(device_id, content) => {
                 log::debug!(
                     "ClipboardReceived from {device_id} ({} chars)",
@@ -5018,7 +5072,7 @@ impl cosmic::Application for CosmicConnect {
                     .find(|d| d.id == device_id)
                     .map(|d| d.name.clone())
                     .unwrap_or_else(|| device_id.clone());
-                let preview = truncate_text(&content, 80);
+                let preview = clipboard_alert(self.clipboard_preview, &content);
                 if let Some(backend) = self.backend.clone() {
                     return Task::perform(
                         async move {
@@ -6155,6 +6209,11 @@ impl ShareSignalState {
                     };
 
                     match (plugin.as_str(), member.as_str()) {
+                        ("telephony", "callReceived") => {
+                            if let Ok((event, number, name)) = msg.body().deserialize::<(String, String, String)>() {
+                                return Message::Call(device_id, event, if name.is_empty() { number } else { name });
+                            }
+                        }
                         ("battery", "refreshed") => return Message::RefreshDevices,
                         ("connectivity_report", "refreshed") => return Message::ConnectivityChanged(device_id),
                         ("mprisremote", "propertiesChanged") => return Message::RefreshPlayer(device_id),
@@ -6306,6 +6365,10 @@ impl NotificationActionState {
     }
 }
 
+fn clipboard_alert(preview: bool, content: &str) -> String {
+    if preview { truncate_text(content, 80) } else { "Clipboard updated".into() }
+}
+
 async fn pick_files(folder: bool) -> Result<ActionType, String> {
     let response = SelectedFiles::open_file()
         .title(if folder { "Allow phone to read, write and delete in this folder" } else { "Choose files to send" })
@@ -6351,6 +6414,17 @@ mod tests {
     use crate::model::{ActionType, Notification};
     use cosmic::Application;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn clipboard_is_private_by_default_and_sms_requires_a_connected_device() {
+        let mut app = CosmicConnect::default();
+        assert_eq!(super::clipboard_alert(app.clipboard_preview, "secret"), "Clipboard updated");
+        assert_eq!(super::clipboard_alert(true, "hello"), "hello");
+        let _ = app.update(Message::OpenSms("offline".into()));
+        assert!(app.drafts["offline"].status_error);
+        let _ = app.update(Message::Call("offline".into(), "callReceived".into(), "test".into()));
+        assert!(app.drafts["offline"].last_call.is_none());
+    }
 
     #[test]
     fn failed_snapshot_preserves_reply_and_successful_removal_clears_it() {

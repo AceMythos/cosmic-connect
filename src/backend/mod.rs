@@ -249,6 +249,11 @@ impl KdeConnectBackend {
         ).await.map(|_| ())
     }
 
+    pub async fn open_sms(&self, id: &str) -> Result<()> {
+        self.plugin_proxy(id, "sms", "org.kde.kdeconnect.device.sms").await?
+            .call("launchApp", &()).await
+    }
+
     pub async fn send_clipboard(&self, id: &str) -> Result<()> {
         let p = Self::plugin_path(id, "clipboard");
         self.conn.call_method(
