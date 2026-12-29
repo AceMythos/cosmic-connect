@@ -194,6 +194,7 @@ pub struct CosmicConnect {
     compact_panel: bool,
     panel_bolt_dimmed: bool,
     island_enabled: bool,
+    desktop_live_alerts: Option<bool>,
     island_notification: Option<IslandNotification>,
     island_notification_queue: VecDeque<FeedActivity>,
     island: Option<Id>,
@@ -230,7 +231,7 @@ pub enum Message {
     PopupClosed(Id),
     HelperWindowOpened(Id),
     BackendReady(Arc<KdeConnectBackend>),
-    DevicesUpdated(Vec<Device>, Vec<String>),
+    DevicesUpdated(Vec<Device>, Vec<String>, bool),
     BackendError(String),
     PerformAction(String, ActionType),
     ActionFinished(String, ActionType, Result<String, String>),
@@ -867,11 +868,15 @@ impl CosmicConnect {
                 text::caption("Show only the device icon in the panel. Details stay in the popup.")
                     .size(SIZE_CAPTION),
                 settings::item(
-                    "Floating island",
+                    "Fallback floating island",
                     toggler(self.island_enabled).on_toggle(Message::SetIslandEnabled),
                 ),
                 text::caption(
-                    "Show live activities in a floating capsule. When on, phone notifications, pairing, and transfers skip desktop toasts.",
+                    if self.desktop_live_alerts == Some(true) {
+                        "COSMIC Live Alerts is active. Connect’s island is on standby."
+                    } else {
+                        "Show Connect’s island when COSMIC Live Alerts is unavailable."
+                    },
                 )
                 .size(SIZE_CAPTION),
             ]
@@ -2953,7 +2958,7 @@ impl CosmicConnect {
         if self.helper_mode {
             return Task::none();
         }
-        if !self.island_enabled {
+        if !self.island_enabled || self.desktop_live_alerts != Some(false) {
             self.feed_activity = None;
             self.feed_key = None;
             self.last_feed_line = None;
@@ -3775,6 +3780,7 @@ impl cosmic::Application for CosmicConnect {
             core,
             compact_panel: load_compact_panel(),
             island_enabled: load_island_enabled(),
+            desktop_live_alerts: None,
             helper_mode,
             panel_hosted,
             selected_device_id: initial_device,
@@ -3858,10 +3864,10 @@ impl cosmic::Application for CosmicConnect {
                             .await
                             .map_err(|error| format!("devices: {error}"))?;
                         let pairing = backend.pairing_request_ids().await;
-                        Ok::<_, String>((devices, pairing))
+                        Ok::<_, String>((devices, pairing, backend.desktop_live_alerts().await))
                     },
                     |result| match result {
-                        Ok((devices, pairing)) => Message::DevicesUpdated(devices, pairing),
+                        Ok((devices, pairing, live)) => Message::DevicesUpdated(devices, pairing, live),
                         Err(error) => Message::BackendError(error),
                     },
                 )
@@ -3887,7 +3893,8 @@ impl cosmic::Application for CosmicConnect {
                 return Task::perform(async {}, |_| Message::RefreshDevices)
                     .map(cosmic::Action::App);
             }
-            Message::DevicesUpdated(devices, pairing_ids) => {
+            Message::DevicesUpdated(devices, pairing_ids, live) => {
+                self.desktop_live_alerts = Some(live);
                 log::debug!(
                     "DevicesUpdated: {} devices, {} pairing requests",
                     devices.len(),
@@ -3975,7 +3982,7 @@ impl cosmic::Application for CosmicConnect {
                             .map(|d| d.name.clone())
                             .unwrap_or_else(|| "Unknown device".into());
                         log::info!("Pairing request from '{dev_name}' ({pid})");
-                        if !self.island_enabled {
+                        if !self.island_enabled && !live {
                             if let Some(backend) = self.backend.clone() {
                                 let name = dev_name;
                                 let did = pid.clone();
@@ -4311,7 +4318,7 @@ impl cosmic::Application for CosmicConnect {
                     return tasks;
                 }
 
-                if self.island_enabled {
+                if self.island_enabled && self.desktop_live_alerts == Some(false) {
                     let stale = self.phone_toasts.remove(&key);
                     self.push_island_notification(island_notification_feed(&device_id, &notif));
                     let mut tasks = self.refresh_island();
@@ -4629,7 +4636,7 @@ impl cosmic::Application for CosmicConnect {
                     }
                 }
                 let island_task = self.refresh_island();
-                if self.island_enabled {
+                if self.island_enabled || self.desktop_live_alerts == Some(true) {
                     return island_task;
                 }
                 let prev = self.last_notif_pct.get(&nkey).copied().unwrap_or(-5);
@@ -4741,7 +4748,7 @@ impl cosmic::Application for CosmicConnect {
 
                 self.transfer_failures.remove(&transfer_id);
                 let island_task = self.refresh_island();
-                if self.island_enabled {
+                if self.island_enabled || self.desktop_live_alerts == Some(true) {
                     self.active_notifs.remove(&nkey);
                     self.pending_notif_requests.remove(&nkey);
                     self.last_notif_pct.remove(&nkey);
@@ -4803,7 +4810,7 @@ impl cosmic::Application for CosmicConnect {
                     },
                 );
                 let island_task = self.refresh_island();
-                if self.island_enabled {
+                if self.island_enabled || self.desktop_live_alerts == Some(true) {
                     self.active_notifs.remove(&nkey);
                     self.pending_notif_requests.remove(&nkey);
                     self.last_notif_pct.remove(&nkey);
@@ -5157,6 +5164,9 @@ impl cosmic::Application for CosmicConnect {
                 }
                 self.island_enabled = enabled;
                 save_island_enabled(enabled);
+                if self.desktop_live_alerts != Some(false) {
+                    return Task::none();
+                }
                 self.clear_all_island_notifications();
                 let mut tasks = self.refresh_island();
                 if enabled {
@@ -5479,7 +5489,7 @@ impl cosmic::Application for CosmicConnect {
                 let poll = unfold(PollState::new(), |mut state| async {
                     tokio::time::sleep(POLL_INTERVAL).await;
                     let msg = match state.poll().await {
-                        Ok((devices, pairing)) => Message::DevicesUpdated(devices, pairing),
+                        Ok((devices, pairing, live)) => Message::DevicesUpdated(devices, pairing, live),
                         Err(e) => Message::BackendError(e),
                     };
                     Some((msg, state))
@@ -5972,7 +5982,7 @@ impl PollState {
         Self { backend: None }
     }
 
-    async fn poll(&mut self) -> Result<(Vec<Device>, Vec<String>), String> {
+    async fn poll(&mut self) -> Result<(Vec<Device>, Vec<String>, bool), String> {
         if self.backend.is_none() {
             match KdeConnectBackend::new().await {
                 Ok(backend) => self.backend = Some(backend),
@@ -6003,7 +6013,7 @@ impl PollState {
                 d.pair_state
             );
         }
-        Ok((devices, pairing))
+        Ok((devices, pairing, backend.desktop_live_alerts().await))
     }
 }
 
@@ -6583,6 +6593,7 @@ mod tests {
     fn dismissing_a_notification_lets_the_queue_advance() {
         let mut app = CosmicConnect::default();
         app.island_enabled = true;
+        app.desktop_live_alerts = Some(false);
 
         let first = island_notification_feed("dev", &phone_notification("1", "11"));
         let second = island_notification_feed("dev", &phone_notification("2", "22"));
@@ -6596,6 +6607,21 @@ mod tests {
             app.current_feed().map(|feed| feed.key),
             Some(second.key.clone())
         );
+    }
+
+    #[test]
+    fn desktop_live_alerts_retire_the_fallback_without_changing_preference() {
+        let mut app = CosmicConnect::default();
+        app.island_enabled = true;
+        app.desktop_live_alerts = Some(true);
+        app.push_island_notification(island_notification_feed("dev", &phone_notification("1", "11")));
+        app.feed_activity = app.current_feed();
+        assert!(app.feed_activity.is_some());
+        let _ = app.refresh_island();
+        assert!(app.feed_activity.is_none());
+        assert!(app.island_notification.is_none());
+        assert!(!app.island_open());
+        assert!(app.island_enabled);
     }
 
     #[test]

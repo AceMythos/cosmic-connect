@@ -422,6 +422,18 @@ impl KdeConnectBackend {
         }
     }
 
+    pub async fn desktop_live_alerts(&self) -> bool {
+        self.conn.call_method(
+            Some("org.freedesktop.Notifications"),
+            "/org/freedesktop/Notifications",
+            Some("org.freedesktop.Notifications"),
+            "GetCapabilities",
+            &(),
+        ).await.ok()
+            .and_then(|reply| reply.body().deserialize::<Vec<String>>().ok())
+            .is_some_and(|caps| caps.iter().any(|cap| cap == "x-cosmic-live-alerts"))
+    }
+
     pub async fn force_discovery(&self) -> Result<()> {
         self.conn.call_method(
             Some(KDE_CONNECT_SERVICE), DAEMON_PATH,
