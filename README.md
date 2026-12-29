@@ -31,11 +31,17 @@ Star the repo if you use it.
 - Drag the now-playing slider to seek on your phone
 - Expand, dismiss, and reply to phone notifications
 - Send clipboard text, files, text snippets, and URLs
+- Drop local files on the panel icon, review the destination, and confirm the send
+- Choose **File → Take a screenshot** to capture and review an image through the desktop portal
+- Check outgoing progress and retry from **Device details** during the current session
+- See recent incoming and missed calls, and open the paired phone in KDE Connect SMS
+- Control clipboard previews in **Device details → Panel** (hidden by default)
 - Receive files with transfer progress and open them
 - Browse device files over SFTP
 - Accept pairing requests and unpair with confirmation
 
-All actions route through D-Bus to the KDE Connect daemon. You need KDE Connect on both ends.
+Phone actions use the KDE Connect daemon over D-Bus. You need KDE Connect on both ends.
+Hiding clipboard previews affects applet alerts only. KDE Connect controls clipboard synchronization.
 
 ## Install
 
@@ -84,7 +90,7 @@ The Makefile clones a [patched fork](https://github.com/AceMythos/kdeconnect-for
 
 ### Transfer progress D-Bus signals
 
-KDE Connect's stock D-Bus interface emits `shareReceived` when a transfer finishes. The patch adds four signals:
+The patched share plugin exposes the following progress signals:
 
 | Signal | Args |
 |---|---|
@@ -92,6 +98,13 @@ KDE Connect's stock D-Bus interface emits `shareReceived` when a transfer finish
 | `transferProgress` | `transferId, bytesTransferred, totalBytes, percent` |
 | `transferFinished` | `transferId, url` |
 | `transferFailed` | `transferId, errorCode, errorString` |
+| `uploadStatus` | `id, sent, total, state` |
+
+Outgoing LAN progress requires `shareTracked(url, id)` from fork commit `748fa11cf`
+or later. **Sent** means the laptop finished writing the upload. The phone does
+not acknowledge saving the file. Older daemons use `shareUrls` and show
+**Unconfirmed**. Check the destination before resending to avoid duplicates.
+Retry checks the source size and modification time. Select changed files again.
 
 ### Native notification suppression
 
@@ -105,7 +118,10 @@ The fork blocks KDE Connect's desktop notifications for file transfers and pairi
 
 `src/model.rs` -- data shapes: `Device`, `DeviceType`, `ActionType`.
 
-`src/app.rs` -- applet lifecycle. Renders popup UI, manages form state per device, polls every 2s for device updates.
+`src/app.rs` -- applet lifecycle, per-device state and signal handling. A five-second
+device check handles reconnection and schedules periodic reconciliation.
+
+`src/uploads.rs` -- local file checks, screenshot capture and outgoing transfer state.
 
 `src/main.rs` -- runs the COSMIC applet loop.
 
@@ -118,14 +134,12 @@ The fork blocks KDE Connect's desktop notifications for file transfers and pairi
 | [cosmic-utils/kdeconnect](https://github.com/cosmic-utils/kdeconnect) | Native Rust reimplementation | None | No | N/A | No |
 | [olafkfreund/cosmic-ext-connect](https://github.com/olafkfreund/cosmic-ext-connect-desktop-app) | Native Rust + Android app | Own protocol | No | N/A | No |
 
-cosmic-connect is a 2k-line D-Bus client wrapping the proven KDE Connect C++ daemon.
-
 ## Known issues
 
 - Transfer progress and notification suppression need the [patched KDE Connect fork](#install) (built by `make install`)
-- File chooser needs libcosmic built with `cosmic::dialog` feature
+- File and screenshot dialogs require working desktop portals. Drops require `text/uri-list` and regular local files.
 - Wayland-only (uses wl-paste)
-- No SMS/conversation UI
+- Messages opens `kdeconnect-sms` through the phone's SMS plugin. Phone permissions and the desktop client are required.
 
 ## Contributing
 
