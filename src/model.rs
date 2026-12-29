@@ -204,7 +204,7 @@ impl ActionType {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Notification {
     pub id: String,
     pub internal_id: String,

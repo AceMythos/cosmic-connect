@@ -19,6 +19,7 @@ pub struct KdeConnectBackend {
     proxies: Mutex<HashMap<String, Proxy<'static>>>,
     proxy_cache_started: Mutex<Instant>,
     notification_ids: Mutex<HashMap<String, String>>,
+    devices_cache: Mutex<HashMap<String, (Instant, Device)>>,
 }
 
 impl KdeConnectBackend {
@@ -32,6 +33,7 @@ impl KdeConnectBackend {
             proxies: Mutex::new(HashMap::new()),
             proxy_cache_started: Mutex::new(Instant::now()),
             notification_ids: Mutex::new(HashMap::new()),
+            devices_cache: Mutex::new(HashMap::new()),
         })
     }
 
@@ -441,6 +443,18 @@ impl KdeConnectBackend {
         ).await.map(|_| ())
     }
 
+    pub fn invalidate_devices(&self) {
+        self.devices_cache.lock().unwrap().clear();
+        self.clear_proxy_cache();
+    }
+
+    pub async fn daemon_owner(&self) -> Result<String> {
+        self.conn.call_method(
+            Some("org.freedesktop.DBus"), "/org/freedesktop/DBus",
+            Some("org.freedesktop.DBus"), "GetNameOwner", &(KDE_CONNECT_SERVICE,),
+        ).await?.body().deserialize()
+    }
+
     pub async fn devices(&self) -> Result<Vec<Device>> {
         self.maybe_rebuild_proxy_cache();
 
@@ -454,6 +468,7 @@ impl KdeConnectBackend {
         };
 
         let mut devices = Vec::with_capacity(ids.len());
+        self.devices_cache.lock().unwrap().retain(|id, _| ids.contains(id));
         for id in ids {
             match self.fetch_device(&id).await {
                 Some(device) if device.should_display() => devices.push(device),
@@ -488,12 +503,18 @@ impl KdeConnectBackend {
     async fn fetch_device(&self, id: &str) -> Option<Device> {
         let proxy = self.device_proxy(id).await.ok()?;
 
+        let is_reachable = proxy.get_property("isReachable").await.ok()?;
+        let pair_state = proxy.get_property("pairState").await.ok()?;
+        if let Some((_, device)) = self.devices_cache.lock().unwrap().get(id).filter(|(at, d)| {
+            at.elapsed() < Duration::from_secs(30) && d.is_reachable == is_reachable
+                && d.pair_state == pair_state
+        }) {
+            return Some(device.clone());
+        }
         let name: String = proxy.get_property("name").await.ok()?;
         let device_type_raw: String = proxy.get_property("type").await.unwrap_or_default();
         let device_type = DeviceType::from_str(&device_type_raw);
-        let is_reachable = proxy.get_property("isReachable").await.unwrap_or(false);
         let is_paired = proxy.get_property("isPaired").await.unwrap_or(false);
-        let pair_state = proxy.get_property("pairState").await.unwrap_or(0);
         let supported_plugins = proxy.get_property("supportedPlugins").await.unwrap_or_default();
         let loaded_plugins: Vec<String> = proxy.call("loadedPlugins", &()).await.unwrap_or_default();
 
@@ -503,7 +524,7 @@ impl KdeConnectBackend {
             None
         };
 
-        Some(Device {
+        let device = Device {
             id: id.to_string(),
             name,
             device_type,
@@ -513,7 +534,9 @@ impl KdeConnectBackend {
             battery,
             supported_plugins,
             loaded_plugins,
-        })
+        };
+        self.devices_cache.lock().unwrap().insert(id.to_string(), (Instant::now(), device.clone()));
+        Some(device)
     }
 
     pub async fn perform_action(&self, device_id: &str, action: &ActionType) -> Result<String> {
@@ -607,41 +630,36 @@ impl KdeConnectBackend {
         format!("/modules/kdeconnect/devices/{device_id}/notifications/{notif_id}")
     }
 
-    pub async fn fetch_notifications(&self, device_id: &str) -> Vec<Notification> {
+    pub async fn fetch_notifications(&self, device_id: &str) -> Option<Vec<Notification>> {
         let p = Self::plugin_path(device_id, "notifications");
         let ids: Vec<String> = match self.conn.call_method(
             Some(KDE_CONNECT_SERVICE), p.as_str(),
             Some("org.kde.kdeconnect.device.notifications"), "activeNotifications", &(),
         ).await {
-            Ok(reply) => reply.body().deserialize().unwrap_or_default(),
+            Ok(reply) => reply.body().deserialize().ok()?,
             Err(e) => {
                 log::warn!("activeNotifications failed: {e}");
-                return vec![];
+                return None;
             }
         };
 
         let mut notifs = Vec::with_capacity(ids.len());
         for nid in &ids {
-            if let Some(n) = self.fetch_notification(device_id, nid).await {
-                self.notification_ids
-                    .lock()
-                    .expect("notification cache poisoned")
-                    .insert(
-                        format!("{device_id}\u{0}{}", n.internal_id),
-                        n.id.clone(),
-                    );
-                notifs.push(n);
-            }
+            notifs.push(self.fetch_notification(device_id, nid).await?);
         }
-        notifs
+        Some(notifs)
     }
 
     pub async fn fetch_notification(&self, device_id: &str, notif_id: &str) -> Option<Notification> {
         let proxy = self.notification_proxy(device_id, notif_id).await.ok()?;
 
+        let internal_id: String = proxy.get_property("internalId").await.ok()?;
+        self.notification_ids.lock().unwrap().insert(
+            format!("{device_id}\u{0}{internal_id}"), notif_id.to_owned(),
+        );
         Some(Notification {
             id: notif_id.to_string(),
-            internal_id: proxy.get_property("internalId").await.ok().unwrap_or_default(),
+            internal_id,
             app_name: proxy.get_property("appName").await.ok().unwrap_or_default(),
             title: proxy.get_property("title").await.ok().unwrap_or_default(),
             text: proxy.get_property("text").await.ok().unwrap_or_default(),
@@ -684,7 +702,7 @@ impl KdeConnectBackend {
                 Some("org.kde.kdeconnect.device.notifications.notification"), "dismiss", &(),
             ).await.map(|_| ())
         } else {
-            Ok(())
+            Err(zbus::Error::Failure("Notification no longer available".into()))
         }
     }
 
@@ -697,7 +715,7 @@ impl KdeConnectBackend {
                 Some("org.kde.kdeconnect.device.notifications.notification"), "sendReply", &(text,),
             ).await.map(|_| ())
         } else {
-            Ok(())
+            Err(zbus::Error::Failure("Notification no longer available".into()))
         }
     }
 
@@ -713,7 +731,7 @@ impl KdeConnectBackend {
             return Some(id);
         }
 
-        self.fetch_notifications(device_id).await;
+        self.fetch_notifications(device_id).await?;
         self.notification_ids
             .lock()
             .expect("notification cache poisoned")

@@ -34,6 +34,7 @@ use cosmic::widget::{
     text, toggler, tooltip,
 };
 use cosmic::{Action, Element, Task};
+use cosmic::Application as _;
 
 use crate::widgets::{
     frosted_bg, on_overlay, BORDER_GLASS_ALPHA, CARD_LUM_DARKEN, OPACITY_CARD, OPACITY_COATING,
@@ -51,7 +52,8 @@ use crate::model::{
 };
 
 const ID: &str = "io.github.acemythos.Connect";
-const POLL_INTERVAL: Duration = Duration::from_secs(2);
+const POLL_INTERVAL: Duration = Duration::from_secs(5);
+const RECONCILE: Duration = Duration::from_secs(30);
 const MAX_RECEIVED_HISTORY: usize = 50;
 const STATUS_TIMEOUT: Duration = Duration::from_secs(6);
 const DISCOVERY_INTERVAL_OPEN: Duration = Duration::from_secs(30);
@@ -76,7 +78,6 @@ const ISLAND_HOVER_EXPAND_DELAY: Duration = Duration::from_millis(420);
 const ISLAND_HOVER_COLLAPSE_DELAY: Duration = Duration::from_millis(450);
 const ISLAND_EQ_INTERVAL: Duration = Duration::from_millis(90);
 const ISLAND_RECONCILE_INTERVAL: Duration = Duration::from_millis(250);
-const HELPER_FEED_INTERVAL: Duration = Duration::from_millis(200);
 const PLAYER_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 const TRANSFER_DONE_HOLD: Duration = Duration::from_secs(4);
 const TRANSFER_FAIL_HOLD: Duration = Duration::from_secs(6);
@@ -155,6 +156,13 @@ struct DeviceDraft {
     status_error: bool,
     status_at: Option<Instant>,
     notifications: Vec<Notification>,
+    snapshot: Option<Instant>,
+    synced: Option<Instant>,
+    pending: HashMap<String, Instant>,
+    connectivity_request: Option<Instant>,
+    connectivity_at: Option<Instant>,
+    player_request: Option<Instant>,
+    player_dirty: bool,
     selected_notification: Option<String>,
     notify_reply_text: String,
     player: Option<PlayerInfo>,
@@ -163,6 +171,34 @@ struct DeviceDraft {
     connectivity: Option<ConnectivityInfo>,
     seek_preview: Option<i64>,
     composer_mode: ShareKind,
+}
+
+impl DeviceDraft {
+    fn position(&self, player: &PlayerInfo, now: Instant) -> i64 {
+        let elapsed = if player.is_playing {
+            self.player_updated_at.map_or(0, |at| now.saturating_duration_since(at).as_millis() as i64)
+        } else { 0 };
+        player.position.saturating_add(elapsed).clamp(0, player.length.max(0))
+    }
+
+    fn invalidate(&mut self) {
+        self.synced = None;
+        self.snapshot = None;
+        self.pending.clear();
+        self.connectivity_request = None;
+        self.connectivity_at = None;
+        self.player_request = None;
+        self.player_updated_at = None;
+        self.player_dirty = true;
+    }
+
+    fn reconcile_selection(&mut self) {
+        if self.selected_notification.as_ref().is_some_and(|id|
+            !self.notifications.iter().any(|n| &n.internal_id == id)) {
+            self.selected_notification = None;
+            self.notify_reply_text.clear();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -219,7 +255,9 @@ pub struct CosmicConnect {
     helper_hidden_at: Option<Instant>,
     pairing_requests: HashSet<String>,
     transfer_failures: HashMap<String, TransferFailure>,
-    player_refresh_inflight: bool,
+    daemon_owner: String,
+    polling: bool,
+    repoll: bool,
     panel_hosted: bool,
     helper_mode: bool,
 }
@@ -231,7 +269,10 @@ pub enum Message {
     PopupClosed(Id),
     HelperWindowOpened(Id),
     BackendReady(Arc<KdeConnectBackend>),
-    DevicesUpdated(Vec<Device>, Vec<String>, bool),
+    Poll,
+    ConnectivityChanged(String),
+    PollFailed(String),
+    DevicesUpdated(Vec<Device>, Vec<String>, bool, String),
     BackendError(String),
     PerformAction(String, ActionType),
     ActionFinished(String, ActionType, Result<String, String>),
@@ -242,7 +283,7 @@ pub enum Message {
     FileChooserFinished(String, Result<ActionType, String>),
     DiscoverDevices,
     RefreshNotifications(String),
-    NotificationsLoaded(String, Vec<Notification>),
+    NotificationsLoaded(String, Instant, Option<Vec<Notification>>),
     SelectNotification(String, String),
     NotifyReplyChanged(String, String),
     SendNotifyReply(String, String),
@@ -251,10 +292,11 @@ pub enum Message {
     PhoneNotificationChanged(String, String),
     PhoneNotificationRemoved(String, String),
     PhoneNotificationsCleared(String),
-    PhoneNotificationFetched(String, String, Option<Notification>),
+    PhoneNotificationFetched(String, String, Instant, Option<Notification>),
     PhoneToastShown(String, Result<u32, String>),
     RefreshPlayer(String),
     PlayerInfoUpdated(String, Option<PlayerInfo>),
+    PlayerResult(String, Instant, Option<PlayerInfo>),
     MediaAction(String, String),
     SeekPreview(String, i64),
     SeekCommit(String),
@@ -290,7 +332,7 @@ pub enum Message {
     SendShareUrl(String),
     OpenReceivedFile(String, String),
     FileOpenFinished(String, Result<(), String>),
-    ConnectivityUpdated(String, Option<ConnectivityInfo>),
+    ConnectivityUpdated(String, Instant, Option<ConnectivityInfo>),
     Tick,
     BoltBlink,
     FileReceived(String, String),
@@ -767,6 +809,35 @@ fn island_notification_feed(device_id: &str, notif: &Notification) -> FeedActivi
 }
 
 impl CosmicConnect {
+    fn sync_selected(&mut self) -> Task<Action<Message>> {
+        let Some(device) = self.selected_device().filter(|d| d.is_reachable && d.is_paired).cloned()
+        else { return Task::none() };
+        let Some(backend) = self.backend.clone() else { return Task::none() };
+        let id = device.id.clone();
+        let draft = self.draft_mut(&id);
+        let refresh_notifications = device.has_plugin("kdeconnect_notifications")
+            && draft.snapshot.is_none() && draft.pending.is_empty()
+            && draft.synced.is_none_or(|at| at.elapsed() >= RECONCILE);
+        let mut tasks = Vec::new();
+        if device.has_plugin("kdeconnect_connectivity_report")
+            && draft.connectivity_request.is_none()
+            && draft.connectivity_at.is_none_or(|at| at.elapsed() >= RECONCILE) {
+            let at = Instant::now();
+            draft.connectivity_request = Some(at);
+            let did = id.clone();
+            let target = id.clone();
+            tasks.push(Task::perform(
+                async move { backend.connectivity_info(&did).await },
+                move |c| Message::ConnectivityUpdated(target, at, c),
+            ).map(cosmic::Action::App));
+        }
+        if refresh_notifications {
+            tasks.push(self.update(Message::RefreshNotifications(id)));
+        }
+        tasks.push(self.update(Message::PlayerTick));
+        Task::batch(tasks)
+    }
+
     fn draft_mut(&mut self, device_id: &str) -> &mut DeviceDraft {
         self.drafts.entry(device_id.to_string()).or_default()
     }
@@ -1248,7 +1319,7 @@ impl CosmicConnect {
         let display_position = self
             .drafts
             .get(&device.id)
-            .and_then(|draft| draft.seek_preview)
+            .map(|draft| draft.seek_preview.unwrap_or_else(|| draft.position(player, Instant::now())))
             .unwrap_or(player.position)
             .clamp(0, track_length);
         let progress = if track_length > 0 {
@@ -2645,7 +2716,8 @@ impl CosmicConnect {
         let device_id = self.selected_device_id.clone()?;
         let device_name = self.selected_device_name(&device_id);
         let draft = self.drafts.get(&device_id)?;
-        let player = draft.player.as_ref()?.clone();
+        let mut player = draft.player.as_ref()?.clone();
+        player.position = draft.position(&player, Instant::now()) / 1000 * 1000;
         if player.title.trim().is_empty() {
             return None;
         }
@@ -3850,25 +3922,37 @@ impl cosmic::Application for CosmicConnect {
                     ))
                 };
             }
-            Message::RefreshDevices => {
-                let Some(backend) = self.backend.clone() else {
-                    self.error = Some("KDE Connect backend unavailable".into());
+            Message::Poll | Message::RefreshDevices => {
+                let force = matches!(message, Message::RefreshDevices);
+                if self.polling {
+                    self.repoll |= force;
                     return Task::none();
+                }
+                let Some(backend) = self.backend.clone() else {
+                    self.polling = true;
+                    return Task::perform(KdeConnectBackend::new(), |result| match result {
+                        Ok(b) => Message::BackendReady(Arc::new(b)),
+                        Err(e) => Message::PollFailed(e.to_string()),
+                    }).map(cosmic::Action::App);
                 };
-                self.is_discovering = false;
+                self.polling = true;
+                let owner = self.daemon_owner.clone();
+                if force { self.is_discovering = false; }
 
                 return Task::perform(
                     async move {
+                        let current = backend.daemon_owner().await.map_err(|e| e.to_string())?;
+                        if force || current != owner { backend.invalidate_devices(); }
                         let devices = backend
                             .devices()
                             .await
                             .map_err(|error| format!("devices: {error}"))?;
                         let pairing = backend.pairing_request_ids().await;
-                        Ok::<_, String>((devices, pairing, backend.desktop_live_alerts().await))
+                        Ok::<_, String>((devices, pairing, backend.desktop_live_alerts().await, current))
                     },
                     |result| match result {
-                        Ok((devices, pairing, live)) => Message::DevicesUpdated(devices, pairing, live),
-                        Err(error) => Message::BackendError(error),
+                        Ok((devices, pairing, live, owner)) => Message::DevicesUpdated(devices, pairing, live, owner),
+                        Err(error) => Message::PollFailed(error),
                     },
                 )
                 .map(cosmic::Action::App);
@@ -3887,13 +3971,36 @@ impl cosmic::Application for CosmicConnect {
                 return cosmic::iced::window::close(window_id).map(cosmic::Action::App);
             }
             Message::BackendReady(backend) => {
+                self.polling = false;
                 log::info!("Backend ready");
                 self.backend = Some(backend);
                 self.error = None;
                 return Task::perform(async {}, |_| Message::RefreshDevices)
                     .map(cosmic::Action::App);
             }
-            Message::DevicesUpdated(devices, pairing_ids, live) => {
+            Message::PollFailed(error) => {
+                self.polling = false;
+                self.backend = None;
+                self.daemon_owner.clear();
+                for draft in self.drafts.values_mut() { draft.invalidate(); }
+                self.error = Some(error);
+            }
+            Message::DevicesUpdated(devices, pairing_ids, live, owner) => {
+                self.polling = false;
+                if std::mem::take(&mut self.repoll) {
+                    return self.update(Message::RefreshDevices);
+                }
+                for device in &devices {
+                    if self.daemon_owner != owner || !self.devices.iter().any(|old|
+                        old.id == device.id && old.is_reachable == device.is_reachable
+                            && old.loaded_plugins == device.loaded_plugins) {
+                        let draft = self.draft_mut(&device.id);
+                        draft.invalidate();
+                        draft.player = None;
+                        draft.connectivity = None;
+                    }
+                }
+                self.daemon_owner = owner;
                 self.desktop_live_alerts = Some(live);
                 log::debug!(
                     "DevicesUpdated: {} devices, {} pairing requests",
@@ -4013,43 +4120,8 @@ impl cosmic::Application for CosmicConnect {
                         }
                     }
                 }
-                let selected_id = self.selected_device_id.clone();
                 let popup_open = self.popup.is_some();
-                for device in &self.devices {
-                    if !device.is_reachable {
-                        continue;
-                    }
-                    let selected = selected_id.as_deref() == Some(device.id.as_str());
-
-                    if selected && device.has_plugin("kdeconnect_notifications") {
-                        let Some(backend) = self.backend.clone() else {
-                            continue;
-                        };
-                        let did = device.id.clone();
-                        let did2 = did.clone();
-                        tasks = tasks.chain(
-                            Task::perform(
-                                async move { backend.fetch_notifications(&did).await },
-                                move |n| Message::NotificationsLoaded(did2, n),
-                            )
-                            .map(cosmic::Action::App),
-                        );
-                    }
-                    if selected && device.has_plugin("kdeconnect_connectivity_report") {
-                        let Some(backend) = self.backend.clone() else {
-                            continue;
-                        };
-                        let did = device.id.clone();
-                        let did2 = did.clone();
-                        tasks = tasks.chain(
-                            Task::perform(
-                                async move { backend.connectivity_info(&did).await },
-                                move |c| Message::ConnectivityUpdated(did2, c),
-                            )
-                            .map(cosmic::Action::App),
-                        );
-                    }
-                }
+                tasks = tasks.chain(self.sync_selected());
 
                 let has_reachable = self.devices.iter().any(|d| d.is_reachable);
                 let now = Instant::now();
@@ -4207,6 +4279,8 @@ impl cosmic::Application for CosmicConnect {
                             draft.selected_notification = None;
                         }
                         ActionType::Seek(position) => {
+                            draft.player_updated_at = Some(Instant::now());
+                            draft.player_request = None;
                             if let Some(player) = draft.player.as_mut() {
                                 player.position = *position;
                             }
@@ -4262,9 +4336,11 @@ impl cosmic::Application for CosmicConnect {
                     return Task::none();
                 };
                 let did = device_id.clone();
+                let at = Instant::now();
+                self.draft_mut(&did).snapshot = Some(at);
                 return Task::perform(
                     async move { backend.fetch_notifications(&did).await },
-                    move |notifs| Message::NotificationsLoaded(device_id, notifs),
+                    move |notifs| Message::NotificationsLoaded(device_id, at, notifs),
                 )
                 .map(cosmic::Action::App);
             }
@@ -4274,21 +4350,36 @@ impl cosmic::Application for CosmicConnect {
                 };
                 let did = device_id.clone();
                 let pid = public_id.clone();
+                let at = Instant::now();
+                let draft = self.draft_mut(&did);
+                draft.snapshot = None;
+                draft.pending.insert(pid.clone(), at);
                 return Task::perform(
                     async move { backend.fetch_notification(&did, &pid).await },
-                    move |notif| Message::PhoneNotificationFetched(device_id, public_id, notif),
+                    move |notif| Message::PhoneNotificationFetched(device_id, public_id, at, notif),
                 )
                 .map(cosmic::Action::App);
             }
-            Message::PhoneNotificationFetched(device_id, public_id, notif) => {
+            Message::PhoneNotificationFetched(device_id, public_id, at, notif) => {
+                let Some(draft) = self.drafts.get_mut(&device_id) else { return Task::none() };
+                if draft.pending.get(&public_id) != Some(&at) { return Task::none(); }
+                draft.pending.remove(&public_id);
+                draft.snapshot = None;
                 let key = phone_toast_key(&device_id, &public_id);
                 let Some(notif) = notif else {
+                    draft.synced = None;
                     log::debug!(
                         "Phone notification {public_id} vanished before it could be fetched"
                     );
                     return Task::none();
                 };
 
+                if let Some(old) = draft.notifications.iter_mut().find(|n| n.id == public_id) {
+                    if *old == notif { return Task::none(); }
+                    *old = notif.clone();
+                } else {
+                    draft.notifications.push(notif.clone());
+                }
                 let media_notification = self
                     .drafts
                     .get(&device_id)
@@ -4384,6 +4475,11 @@ impl cosmic::Application for CosmicConnect {
                 Err(error) => log::warn!("Failed to show phone notification toast: {error}"),
             },
             Message::PhoneNotificationRemoved(device_id, public_id) => {
+                let draft = self.draft_mut(&device_id);
+                draft.pending.remove(&public_id);
+                draft.snapshot = None;
+                draft.notifications.retain(|n| n.id != public_id);
+                draft.reconcile_selection();
                 let key = phone_toast_key(&device_id, &public_id);
                 let island_changed = self.remove_island_notification(&device_id, &public_id);
                 let mut tasks = if island_changed {
@@ -4407,6 +4503,11 @@ impl cosmic::Application for CosmicConnect {
                 return tasks;
             }
             Message::PhoneNotificationsCleared(device_id) => {
+                let draft = self.draft_mut(&device_id);
+                draft.snapshot = None;
+                draft.pending.clear();
+                draft.notifications.clear();
+                draft.reconcile_selection();
                 let prefix = format!("{device_id}\u{0}");
                 let island_changed = self.clear_transient_island_notifications(&device_id);
                 let mut tasks = if island_changed {
@@ -4440,18 +4541,17 @@ impl cosmic::Application for CosmicConnect {
                 }
                 return tasks;
             }
-            Message::NotificationsLoaded(device_id, notifications) => {
-                let draft = self.draft_mut(&device_id);
-                if let Some(selected) = draft.selected_notification.as_deref() {
-                    if !notifications
-                        .iter()
-                        .any(|notif| notif.internal_id.as_str() == selected)
-                    {
-                        draft.selected_notification = None;
-                        draft.notify_reply_text.clear();
-                    }
-                }
+            Message::NotificationsLoaded(device_id, at, notifications) => {
+                let Some(draft) = self.drafts.get_mut(&device_id) else { return Task::none() };
+                if draft.snapshot != Some(at) { return Task::none(); }
+                draft.snapshot = None;
+                let Some(notifications) = notifications else {
+                    draft.synced = None;
+                    return Task::none();
+                };
+                draft.synced = Some(Instant::now());
                 draft.notifications = notifications;
+                draft.reconcile_selection();
                 return self.refresh_island();
             }
             Message::SelectNotification(device_id, internal_id) => {
@@ -4521,18 +4621,18 @@ impl cosmic::Application for CosmicConnect {
                 .map(cosmic::Action::App);
             }
             Message::RefreshPlayer(device_id) => {
-                let Some(backend) = self.backend.clone() else {
-                    return Task::none();
-                };
-                let did = device_id.clone();
-                return Task::perform(
-                    async move { backend.player_info(&did).await },
-                    move |player| Message::PlayerInfoUpdated(device_id, player),
-                )
-                .map(cosmic::Action::App);
+                if let Some(draft) = self.drafts.get_mut(&device_id) {
+                    draft.player_dirty = true;
+                }
+            }
+            Message::PlayerResult(device_id, at, player) => {
+                let Some(draft) = self.drafts.get_mut(&device_id) else { return Task::none() };
+                if draft.player_request != Some(at) { return Task::none(); }
+                draft.player_request = None;
+                if player.is_none() { return Task::none(); }
+                return self.update(Message::PlayerInfoUpdated(device_id, player));
             }
             Message::PlayerInfoUpdated(device_id, player) => {
-                self.player_refresh_inflight = false;
                 let now = Instant::now();
                 let is_playing = player.as_ref().is_some_and(|player| player.is_playing);
                 let draft = self.draft_mut(&device_id);
@@ -4548,16 +4648,30 @@ impl cosmic::Application for CosmicConnect {
                 if reset_preview {
                     draft.seek_preview = None;
                 }
+                let was_playing = draft.player.as_ref().is_some_and(|p| p.is_playing);
                 draft.player = player;
                 draft.player_updated_at = Some(now);
-                if is_playing {
+                if is_playing || (was_playing && !reset_preview) {
                     draft.player_last_active = Some(now);
                 }
                 self.prune_media_island_notifications(&device_id);
                 return self.refresh_island();
             }
-            Message::ConnectivityUpdated(device_id, connectivity) => {
-                self.draft_mut(&device_id).connectivity = connectivity;
+            Message::ConnectivityChanged(device_id) => {
+                if let Some(draft) = self.drafts.get_mut(&device_id) {
+                    draft.connectivity_at = None;
+                    draft.connectivity_request = None;
+                    return self.sync_selected();
+                }
+            }
+            Message::ConnectivityUpdated(device_id, at, connectivity) => {
+                if let Some(draft) = self.drafts.get_mut(&device_id) {
+                    if draft.connectivity_request == Some(at) {
+                        draft.connectivity_request = None;
+                        draft.connectivity_at = Some(Instant::now());
+                        draft.connectivity = connectivity;
+                    }
+                }
             }
             Message::MediaAction(device_id, action) => {
                 return Task::perform(async {}, move |_| {
@@ -4582,7 +4696,7 @@ impl cosmic::Application for CosmicConnect {
                     let draft = self.draft_mut(&device_id);
                     (
                         draft.seek_preview,
-                        draft.player.as_ref().map(|player| player.position),
+                        draft.player.as_ref().map(|player| draft.position(player, Instant::now())),
                         draft
                             .player
                             .as_ref()
@@ -4985,9 +5099,11 @@ impl cosmic::Application for CosmicConnect {
             Message::NoOp => {}
             Message::SelectDevice(id) => {
                 if self.devices.iter().any(|d| d.id == id) {
+                    self.draft_mut(&id).invalidate();
                     self.selected_device_id = Some(id);
                     self.advanced_device = None;
                     self.device_list_open = false;
+                    return self.sync_selected();
                 }
             }
             Message::ToggleDeviceList => {
@@ -5132,16 +5248,22 @@ impl cosmic::Application for CosmicConnect {
                 if self.helper_mode {
                     return Task::none();
                 }
-                if self.player_refresh_inflight {
-                    return self.refresh_island();
-                }
-                let Some(device_id) = self.selected_device_id.clone() else {
+                let Some(device_id) = self.selected_device()
+                    .filter(|d| d.is_paired && d.is_reachable && d.has_plugin("kdeconnect_mprisremote"))
+                    .map(|d| d.id.clone()) else {
                     return self.refresh_island();
                 };
                 let Some(backend) = self.backend.clone() else {
                     return self.refresh_island();
                 };
-                self.player_refresh_inflight = true;
+                let draft = self.draft_mut(&device_id);
+                if draft.player_request.is_some() || (!draft.player_dirty &&
+                    draft.player_updated_at.is_some_and(|at| at.elapsed() < Duration::from_secs(15))) {
+                    return self.refresh_island();
+                }
+                let at = Instant::now();
+                draft.player_request = Some(at);
+                draft.player_dirty = false;
                 let did = device_id.clone();
                 return Task::perform(
                     async move {
@@ -5150,7 +5272,7 @@ impl cosmic::Application for CosmicConnect {
                             .ok()
                             .flatten()
                     },
-                    move |player| Message::PlayerInfoUpdated(device_id, player),
+                    move |player| Message::PlayerResult(device_id, at, player),
                 )
                 .map(cosmic::Action::App);
             }
@@ -5486,15 +5608,6 @@ impl cosmic::Application for CosmicConnect {
 
         if !self.helper_mode {
             let inner = Subscription::run_with(std::any::TypeId::of::<()>(), |_state| {
-                let poll = unfold(PollState::new(), |mut state| async {
-                    tokio::time::sleep(POLL_INTERVAL).await;
-                    let msg = match state.poll().await {
-                        Ok((devices, pairing, live)) => Message::DevicesUpdated(devices, pairing, live),
-                        Err(e) => Message::BackendError(e),
-                    };
-                    Some((msg, state))
-                });
-
                 let signals = unfold(ShareSignalState::new(), |mut state| async {
                     let msg = state.next().await;
                     Some((msg, state))
@@ -5505,13 +5618,11 @@ impl cosmic::Application for CosmicConnect {
                     Some((msg, state))
                 });
 
-                futures_util::stream::select(
-                    futures_util::stream::select(poll, signals),
-                    notif_actions,
-                )
+                futures_util::stream::select(signals, notif_actions)
             });
 
             subscriptions.push(inner);
+            subscriptions.push(time::every(POLL_INTERVAL).map(|_| Message::Poll));
             subscriptions.push(time::every(PLAYER_REFRESH_INTERVAL).map(|_| Message::PlayerTick));
         }
 
@@ -5524,7 +5635,10 @@ impl cosmic::Application for CosmicConnect {
         }
 
         if self.helper_mode {
-            subscriptions.push(time::every(HELPER_FEED_INTERVAL).map(|_| Message::HelperFeedPoll));
+            subscriptions.push(Subscription::run_with("feed", |_| unfold((), |_| async {
+                crate::island::FEED_CHANGED.notified().await;
+                Some((Message::HelperFeedPoll, ()))
+            })));
             subscriptions
                 .push(time::every(Duration::from_millis(500)).map(|_| Message::HelperExitCheck));
             subscriptions
@@ -5973,50 +6087,6 @@ fn island_text_button<'a>(
     .into()
 }
 
-struct PollState {
-    backend: Option<KdeConnectBackend>,
-}
-
-impl PollState {
-    fn new() -> Self {
-        Self { backend: None }
-    }
-
-    async fn poll(&mut self) -> Result<(Vec<Device>, Vec<String>, bool), String> {
-        if self.backend.is_none() {
-            match KdeConnectBackend::new().await {
-                Ok(backend) => self.backend = Some(backend),
-                Err(error) => {
-                    log::info!("Poll: D-Bus connection failed: {error}");
-                    return Err(format!("D-Bus: {error}"));
-                }
-            }
-        }
-
-        let backend = self.backend.as_ref().unwrap();
-        let devices = backend
-            .devices()
-            .await
-            .map_err(|error| format!("devices: {error}"))?;
-        let pairing = backend.pairing_request_ids().await;
-        log::info!(
-            "Poll: {} devices, {} pairing requests",
-            devices.len(),
-            pairing.len()
-        );
-        for d in &devices {
-            log::debug!(
-                "Poll: device '{}' (reachable={}, paired={}, state={})",
-                d.name,
-                d.is_reachable,
-                d.is_paired,
-                d.pair_state
-            );
-        }
-        Ok((devices, pairing, backend.desktop_live_alerts().await))
-    }
-}
-
 struct ShareSignalState {
     stream: Option<MessageStream>,
 }
@@ -6069,6 +6139,11 @@ impl ShareSignalState {
                         None => continue,
                     };
                     let path_str = path.as_str();
+                    if header.interface().is_some_and(|i| i.as_str() == "org.kde.kdeconnect.device")
+                        && header.member().is_some_and(|m| matches!(m.as_str(),
+                            "reachableChanged" | "pluginsChanged" | "pairStateChanged" | "nameChanged")) {
+                        return Message::RefreshDevices;
+                    }
                     let Some((device_id, plugin)) = parse_device_signal_path(path_str) else {
                         continue;
                     };
@@ -6080,6 +6155,9 @@ impl ShareSignalState {
                     };
 
                     match (plugin.as_str(), member.as_str()) {
+                        ("battery", "refreshed") => return Message::RefreshDevices,
+                        ("connectivity_report", "refreshed") => return Message::ConnectivityChanged(device_id),
+                        ("mprisremote", "propertiesChanged") => return Message::RefreshPlayer(device_id),
                         ("share", "shareReceived") => {
                             if let Ok(file_path) = msg.body().deserialize::<String>() {
                                 return Message::FileReceived(device_id, file_path);
@@ -6273,6 +6351,71 @@ mod tests {
     use crate::model::{ActionType, Notification};
     use cosmic::Application;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn failed_snapshot_preserves_reply_and_successful_removal_clears_it() {
+        let mut app = CosmicConnect::default();
+        let at = Instant::now();
+        let draft = app.draft_mut("a");
+        draft.notifications.push(phone_notification("1", "internal"));
+        draft.selected_notification = Some("internal".into());
+        draft.notify_reply_text = "draft".into();
+        draft.snapshot = Some(at);
+        let _ = app.update(Message::NotificationsLoaded("a".into(), at, None));
+        assert_eq!(app.drafts["a"].notify_reply_text, "draft");
+        assert_eq!(app.drafts["a"].notifications.len(), 1);
+        app.draft_mut("a").snapshot = Some(at);
+        let _ = app.update(Message::NotificationsLoaded("a".into(), at, Some(vec![])));
+        assert!(app.drafts["a"].notify_reply_text.is_empty());
+    }
+
+    #[test]
+    fn changes_merge_by_public_id_and_late_reads_cannot_resurrect_removed_items() {
+        let mut app = CosmicConnect::default();
+        let at = Instant::now();
+        let mut n = phone_notification("1", "internal");
+        n.silent = true;
+        for title in ["first", "updated", "updated"] {
+            n.title = title.into();
+            app.draft_mut("a").pending.insert(n.id.clone(), at);
+            let _ = app.update(Message::PhoneNotificationFetched("a".into(), n.id.clone(), at, Some(n.clone())));
+            assert_eq!(app.drafts["a"].notifications.len(), 1);
+            assert_eq!(app.drafts["a"].notifications[0].title, title);
+        }
+        app.draft_mut("a").snapshot = Some(at);
+        app.draft_mut("a").pending.insert(n.id.clone(), at);
+        let _ = app.update(Message::PhoneNotificationRemoved("a".into(), n.id.clone()));
+        let _ = app.update(Message::NotificationsLoaded("a".into(), at, Some(vec![n.clone()])));
+        let _ = app.update(Message::PhoneNotificationFetched("a".into(), n.id.clone(), at, Some(n)));
+        assert!(app.drafts["a"].notifications.is_empty());
+    }
+
+    #[test]
+    fn playback_uses_monotonic_time_and_stops_at_end_or_pause() {
+        let at = Instant::now();
+        let draft = DeviceDraft { player_updated_at: Some(at), ..Default::default() };
+        let mut player = PlayerInfo { length: 5000, position: 1000, is_playing: true, ..Default::default() };
+        assert_eq!(draft.position(&player, at + Duration::from_millis(1250)), 2250);
+        assert_eq!(draft.position(&player, at + Duration::from_secs(20)), 5000);
+        player.is_playing = false;
+        assert_eq!(draft.position(&player, at + Duration::from_secs(20)), 1000);
+    }
+
+    #[test]
+    fn disconnect_invalidates_pending_reads_without_erasing_text() {
+        let mut app = CosmicConnect::default();
+        let at = Instant::now();
+        let draft = app.draft_mut("a");
+        draft.player_request = Some(at);
+        draft.notify_reply_text = "draft".into();
+        draft.connectivity_request = Some(at);
+        let _ = app.update(Message::PollFailed("offline".into()));
+        let _ = app.update(Message::PlayerResult("a".into(), at, Some(PlayerInfo::default())));
+        let _ = app.update(Message::ConnectivityUpdated("a".into(), at, Some(Default::default())));
+        assert!(app.drafts["a"].player.is_none());
+        assert!(app.drafts["a"].connectivity.is_none());
+        assert_eq!(app.drafts["a"].notify_reply_text, "draft");
+    }
 
     #[test]
     fn popup_parent_id_is_none_before_window_is_ready() {
@@ -6713,9 +6856,12 @@ mod tests {
         hotspot.text = "Mobile data used: 119 MB".to_string();
         hotspot.ongoing = true;
 
+        let at = Instant::now();
+        app.draft_mut("dev").pending.insert(hotspot.id.clone(), at);
         let _ = app.update(Message::PhoneNotificationFetched(
             "dev".to_string(),
             hotspot.id.clone(),
+            at,
             Some(hotspot),
         ));
 

@@ -105,6 +105,7 @@ struct FeedState {
 }
 
 static FEED: OnceLock<Mutex<FeedState>> = OnceLock::new();
+pub static FEED_CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 fn state() -> &'static Mutex<FeedState> {
     FEED.get_or_init(|| {
@@ -136,6 +137,7 @@ fn publish(activity: Option<FeedActivity>) -> u64 {
     state.seq = state.seq.wrapping_add(1);
     state.has_message = true;
     state.activity = activity;
+    FEED_CHANGED.notify_one();
     state.seq
 }
 
