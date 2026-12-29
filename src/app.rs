@@ -232,6 +232,7 @@ pub struct CosmicConnect {
     notified_pair_ids: HashSet<String>,
     pairing_notifs: HashMap<u32, String>,
     phone_toasts: HashMap<String, u32>,
+    toast_requests: HashMap<String, Instant>,
     last_sync: Option<Instant>,
     compact_panel: bool,
     panel_bolt_dimmed: bool,
@@ -307,7 +308,7 @@ pub enum Message {
     PhoneNotificationRemoved(String, String),
     PhoneNotificationsCleared(String),
     PhoneNotificationFetched(String, String, Instant, Option<Notification>),
-    PhoneToastShown(String, Result<u32, String>),
+    PhoneToastShown(String, Instant, Result<u32, String>),
     RefreshPlayer(String),
     PlayerInfoUpdated(String, Option<PlayerInfo>),
     PlayerResult(String, Instant, Option<PlayerInfo>),
@@ -4424,9 +4425,10 @@ impl cosmic::Application for CosmicConnect {
                 if result.is_ok() {
                     let draft = self.draft_mut(&device_id);
                     match &action {
-                        ActionType::ShareText(_) => draft.share_text.clear(),
-                        ActionType::ShareUrl(_) => draft.share_url.clear(),
-                        ActionType::ReplyToNotification(_, _) => {
+                        ActionType::ShareText(text) if draft.share_text.trim() == text => draft.share_text.clear(),
+                        ActionType::ShareUrl(url) if draft.share_url.trim() == url => draft.share_url.clear(),
+                        ActionType::ReplyToNotification(id, text) if draft.selected_notification.as_ref() == Some(id)
+                            && &draft.notify_reply_text == text => {
                             draft.notify_reply_text.clear();
                             draft.selected_notification = None;
                         }
@@ -4539,6 +4541,7 @@ impl cosmic::Application for CosmicConnect {
                     .is_some_and(|player| is_media_notification(&notif, Some(player)));
 
                 if notif.silent || is_android_hotspot_status(&notif) || media_notification {
+                    self.toast_requests.remove(&key);
                     let island_changed = self.remove_island_notification(&device_id, &public_id);
                     let mut tasks = if island_changed {
                         self.refresh_island()
@@ -4562,6 +4565,7 @@ impl cosmic::Application for CosmicConnect {
                 }
 
                 if self.island_enabled && self.desktop_live_alerts == Some(false) {
+                    self.toast_requests.remove(&key);
                     let stale = self.phone_toasts.remove(&key);
                     self.push_island_notification(island_notification_feed(&device_id, &notif));
                     let mut tasks = self.refresh_island();
@@ -4609,6 +4613,7 @@ impl cosmic::Application for CosmicConnect {
                     "Phone notification from '{summary}' on {device_id} (replaces {replaces})"
                 );
                 let toast_key = key.clone();
+                self.toast_requests.insert(key, at);
                 return Task::perform(
                     async move {
                         backend
@@ -4616,16 +4621,25 @@ impl cosmic::Application for CosmicConnect {
                             .await
                             .map_err(|e| e.to_string())
                     },
-                    move |result| Message::PhoneToastShown(toast_key, result),
+                    move |result| Message::PhoneToastShown(toast_key, at, result),
                 )
                 .map(cosmic::Action::App);
             }
-            Message::PhoneToastShown(key, result) => match result {
-                Ok(id) => {
-                    self.phone_toasts.insert(key, id);
+            Message::PhoneToastShown(key, at, result) => {
+                let current = self.toast_requests.get(&key) == Some(&at);
+                if current { self.toast_requests.remove(&key); }
+                match result {
+                    Ok(id) if current => { self.phone_toasts.insert(key, id); }
+                    Ok(id) if self.phone_toasts.get(&key) != Some(&id) => {
+                        if let Some(backend) = self.backend.clone() {
+                            return Task::perform(async move { let _ = backend.close_notification(id).await; },
+                                |_| Message::NoOp).map(cosmic::Action::App);
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error) => log::warn!("Failed to show phone notification toast: {error}"),
                 }
-                Err(error) => log::warn!("Failed to show phone notification toast: {error}"),
-            },
+            }
             Message::PhoneNotificationRemoved(device_id, public_id) => {
                 let draft = self.draft_mut(&device_id);
                 draft.pending.remove(&public_id);
@@ -4633,6 +4647,7 @@ impl cosmic::Application for CosmicConnect {
                 draft.notifications.retain(|n| n.id != public_id);
                 draft.reconcile_selection();
                 let key = phone_toast_key(&device_id, &public_id);
+                self.toast_requests.remove(&key);
                 let island_changed = self.remove_island_notification(&device_id, &public_id);
                 let mut tasks = if island_changed {
                     self.refresh_island()
@@ -4661,6 +4676,7 @@ impl cosmic::Application for CosmicConnect {
                 draft.notifications.clear();
                 draft.reconcile_selection();
                 let prefix = format!("{device_id}\u{0}");
+                self.toast_requests.retain(|key, _| !key.starts_with(&prefix));
                 let island_changed = self.clear_transient_island_notifications(&device_id);
                 let mut tasks = if island_changed {
                     self.refresh_island()
@@ -4730,11 +4746,6 @@ impl cosmic::Application for CosmicConnect {
             }
             Message::DismissNotification(device_id, internal_id) => {
                 log::debug!("DismissNotification: notif {internal_id} on {device_id}");
-                let draft = self.draft_mut(&device_id);
-                if draft.selected_notification.as_deref() == Some(internal_id.as_str()) {
-                    draft.selected_notification = None;
-                    draft.notify_reply_text.clear();
-                }
                 return Task::perform(async {}, move |_| {
                     Message::PerformAction(device_id, ActionType::DismissNotification(internal_id))
                 })
@@ -4744,9 +4755,6 @@ impl cosmic::Application for CosmicConnect {
                 let backend = self.backend.clone();
                 let draft = self.draft_mut(&device_id);
                 let notifs = draft.notifications.clone();
-                draft.notifications.clear();
-                draft.selected_notification = None;
-                draft.notify_reply_text.clear();
                 log::debug!(
                     "DismissAllNotifications: {} notifications on {device_id}",
                     notifs.len()
@@ -4754,6 +4762,7 @@ impl cosmic::Application for CosmicConnect {
                 let Some(backend) = backend else {
                     return Task::none();
                 };
+                let refresh = device_id.clone();
                 return Task::perform(
                     async move {
                         for n in notifs {
@@ -4768,7 +4777,7 @@ impl cosmic::Application for CosmicConnect {
                             }
                         }
                     },
-                    |_| Message::NoOp,
+                    move |_| Message::RefreshNotifications(refresh),
                 )
                 .map(cosmic::Action::App);
             }
@@ -6562,6 +6571,23 @@ mod tests {
         assert!(app.drafts["offline"].status_error);
         let _ = app.update(Message::Call("offline".into(), "callReceived".into(), "test".into()));
         assert!(app.drafts["offline"].last_call.is_none());
+    }
+
+    #[test]
+    fn late_toast_and_reply_results_do_not_replace_newer_state() {
+        let mut app = CosmicConnect::default();
+        let key = super::phone_toast_key("a", "1");
+        let at = Instant::now();
+        app.toast_requests.insert(key.clone(), at);
+        let _ = app.update(Message::PhoneNotificationRemoved("a".into(), "1".into()));
+        let _ = app.update(Message::PhoneToastShown(key, at, Ok(123)));
+        assert!(app.phone_toasts.is_empty());
+        let draft = app.draft_mut("a");
+        draft.selected_notification = Some("one".into());
+        draft.notify_reply_text = "new draft".into();
+        let _ = app.update(Message::ActionFinished("a".into(),
+            ActionType::ReplyToNotification("one".into(), "old".into()), Ok("sent".into())));
+        assert_eq!(app.drafts["a"].notify_reply_text, "new draft");
     }
 
     #[test]
