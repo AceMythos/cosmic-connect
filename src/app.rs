@@ -196,6 +196,17 @@ impl DeviceDraft {
         self.player_dirty = true;
     }
 
+    fn disconnected(&mut self) {
+        self.invalidate();
+        self.player = None;
+        self.connectivity = None;
+        for job in &mut self.uploads {
+            if matches!(job.state, UploadState::Queued | UploadState::Sending(_)) {
+                job.state = UploadState::Unconfirmed;
+            }
+        }
+    }
+
     fn reconcile_selection(&mut self) {
         if self.selected_notification.as_ref().is_some_and(|id|
             !self.notifications.iter().any(|n| &n.internal_id == id)) {
@@ -259,7 +270,6 @@ pub struct CosmicConnect {
     last_feed_line: Option<String>,
     helper_idle_since: Option<Instant>,
     helper_feed_seq: u64,
-    helper_hidden_at: Option<Instant>,
     pairing_requests: HashSet<String>,
     transfer_failures: HashMap<String, TransferFailure>,
     daemon_owner: String,
@@ -3345,12 +3355,8 @@ impl CosmicConnect {
 
     fn sync_helper_surface(&mut self) -> Task<Action<Message>> {
         if self.feed_activity.is_none() {
-            if self.island.is_some() {
-                self.helper_hidden_at.get_or_insert_with(Instant::now);
-            }
             return self.destroy_island();
         }
-        self.helper_hidden_at = None;
         if self.island.is_none() {
             return self.spawn_island();
         }
@@ -4056,7 +4062,14 @@ impl cosmic::Application for CosmicConnect {
 
                 return Task::perform(
                     async move {
-                        let current = backend.daemon_owner().await.map_err(|e| e.to_string())?;
+                        let current = match backend.daemon_owner().await {
+                            Ok(owner) => owner,
+                            Err(_) => {
+                                // GetNameOwner does not activate a stopped service.
+                                backend.device_ids().await.map_err(|e| e.to_string())?;
+                                backend.daemon_owner().await.map_err(|e| e.to_string())?
+                            }
+                        };
                         if force || current != owner { backend.invalidate_devices(); }
                         let devices = backend
                             .devices()
@@ -4097,8 +4110,11 @@ impl cosmic::Application for CosmicConnect {
                 self.polling = false;
                 self.backend = None;
                 self.daemon_owner.clear();
-                for draft in self.drafts.values_mut() { draft.invalidate(); }
+                self.repoll = false;
+                for draft in self.drafts.values_mut() { draft.disconnected(); }
+                for device in &mut self.devices { device.is_reachable = false; }
                 self.error = Some(error);
+                return self.refresh_island();
             }
             Message::DevicesUpdated(devices, pairing_ids, live, owner) => {
                 self.polling = false;
@@ -4109,10 +4125,13 @@ impl cosmic::Application for CosmicConnect {
                     if self.daemon_owner != owner || !self.devices.iter().any(|old|
                         old.id == device.id && old.is_reachable == device.is_reachable
                             && old.loaded_plugins == device.loaded_plugins) {
+                        let interrupted = self.daemon_owner != owner || !device.is_reachable;
                         let draft = self.draft_mut(&device.id);
-                        draft.invalidate();
-                        draft.player = None;
-                        draft.connectivity = None;
+                        if interrupted {
+                            draft.disconnected();
+                        } else {
+                            draft.invalidate();
+                        }
                     }
                 }
                 self.daemon_owner = owner;
@@ -4784,6 +4803,9 @@ impl cosmic::Application for CosmicConnect {
             Message::RefreshPlayer(device_id) => {
                 if let Some(draft) = self.drafts.get_mut(&device_id) {
                     draft.player_dirty = true;
+                    if self.selected_device_id.as_ref() == Some(&device_id) {
+                        return self.update(Message::PlayerTick);
+                    }
                 }
             }
             Message::PlayerResult(device_id, at, player) => {
@@ -5429,12 +5451,8 @@ impl cosmic::Application for CosmicConnect {
                 if !self.helper_mode {
                     return Task::none();
                 }
-                if self.feed_activity.is_some() || self.island_hidden_key.is_some() {
-                    self.helper_hidden_at = None;
-                    return Task::none();
-                }
-                let hidden_at = *self.helper_hidden_at.get_or_insert_with(Instant::now);
-                if hidden_at.elapsed() >= HELPER_HIDDEN_EXIT {
+                if self.feed_activity.is_none() && self.island_hidden_key.is_none()
+                    && crate::island::latest_if_newer(self.helper_feed_seq).is_none() {
                     log::info!("Island helper: idle for too long, exiting");
                     std::process::exit(0);
                 }
@@ -5819,7 +5837,13 @@ impl cosmic::Application for CosmicConnect {
 
             subscriptions.push(inner);
             subscriptions.push(time::every(POLL_INTERVAL).map(|_| Message::Poll));
-            subscriptions.push(time::every(PLAYER_REFRESH_INTERVAL).map(|_| Message::PlayerTick));
+            // The five-second device poll already checks the media fallback deadline.
+            // Only animate a visible island or drain a change received during a read.
+            if self.feed_activity.is_some() || self.selected_device().is_some_and(|d|
+                d.is_paired && d.is_reachable && d.has_plugin("kdeconnect_mprisremote")
+                && self.drafts.get(&d.id).is_some_and(|draft| draft.player_dirty)) {
+                subscriptions.push(time::every(PLAYER_REFRESH_INTERVAL).map(|_| Message::PlayerTick));
+            }
         }
 
         if self.popup.is_some() {
@@ -5835,8 +5859,9 @@ impl cosmic::Application for CosmicConnect {
                 crate::island::FEED_CHANGED.notified().await;
                 Some((Message::HelperFeedPoll, ()))
             })));
-            subscriptions
-                .push(time::every(Duration::from_millis(500)).map(|_| Message::HelperExitCheck));
+            if self.feed_activity.is_none() && self.island_hidden_key.is_none() {
+                subscriptions.push(time::every(HELPER_HIDDEN_EXIT).map(|_| Message::HelperExitCheck));
+            }
             subscriptions
                 .push(cosmic::iced::window::open_events().map(Message::HelperWindowOpened));
         }
@@ -6646,12 +6671,19 @@ mod tests {
         let draft = app.draft_mut("a");
         draft.player_request = Some(at);
         draft.notify_reply_text = "draft".into();
+        let uri = ashpd::url::Url::from_file_path(std::env::current_exe().unwrap()).unwrap();
+        draft.uploads.push_back(super::Upload {
+            id: "1".into(),
+            source: super::Source::local(uri.as_str()).unwrap(),
+            state: super::UploadState::Sending(12),
+        });
         draft.connectivity_request = Some(at);
         let _ = app.update(Message::PollFailed("offline".into()));
         let _ = app.update(Message::PlayerResult("a".into(), at, Some(PlayerInfo::default())));
         let _ = app.update(Message::ConnectivityUpdated("a".into(), at, Some(Default::default())));
         assert!(app.drafts["a"].player.is_none());
         assert!(app.drafts["a"].connectivity.is_none());
+        assert_eq!(app.drafts["a"].uploads[0].state, super::UploadState::Unconfirmed);
         assert_eq!(app.drafts["a"].notify_reply_text, "draft");
     }
 
