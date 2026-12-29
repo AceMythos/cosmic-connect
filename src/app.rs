@@ -35,6 +35,7 @@ use cosmic::widget::{
 };
 use cosmic::{Action, Element, Task};
 use cosmic::Application as _;
+use crate::uploads::{self, Source, State as UploadState, Upload};
 
 use crate::widgets::{
     frosted_bg, on_overlay, BORDER_GLASS_ALPHA, CARD_LUM_DARKEN, OPACITY_CARD, OPACITY_COATING,
@@ -150,6 +151,8 @@ struct IslandCard<'a> {
 
 #[derive(Default)]
 struct DeviceDraft {
+    uploads: VecDeque<Upload>,
+    dropped: Vec<Source>,
     last_call: Option<(Instant, String)>,
     share_text: String,
     share_url: String,
@@ -204,6 +207,7 @@ impl DeviceDraft {
 
 #[derive(Default)]
 pub struct CosmicConnect {
+    next_upload: u64,
     clipboard_preview: bool,
     core: Core,
     popup: Option<Id>,
@@ -275,6 +279,11 @@ pub enum Message {
     SetClipboardPreview(bool),
     Call(String, String, String),
     OpenSms(String),
+    Screenshot(String),
+    ReviewFiles(String, Result<Vec<String>, String>),
+    ConfirmFiles(String, bool),
+    RetryUpload(String, String),
+    UploadStatus(String, String, u64, u64, String),
     ConnectivityChanged(String),
     PollFailed(String),
     DevicesUpdated(Vec<Device>, Vec<String>, bool, String),
@@ -814,6 +823,58 @@ fn island_notification_feed(device_id: &str, notif: &Notification) -> FeedActivi
 }
 
 impl CosmicConnect {
+    fn drop_zone<'a>(&'a self, child: Element<'a, Message>) -> Element<'a, Message> {
+        use cosmic::iced::clipboard::dnd::DndAction;
+        let Some(device) = self.selected_device().filter(|d| d.is_paired && d.is_reachable && d.has_plugin("kdeconnect_share"))
+        else { return child };
+        let id = device.id.clone();
+        cosmic::widget::dnd_destination(child, vec!["text/uri-list".into()])
+            .action(DndAction::Copy)
+            .preferred_action(DndAction::Copy)
+            .on_finish(move |_, bytes, _, _, _| Message::ReviewFiles(id.clone(), uploads::dropped(&bytes)))
+            .into()
+    }
+
+    fn queue_files(&mut self, id: String, sources: Vec<Source>) -> Task<Action<Message>> {
+        let Some(backend) = self.backend.clone().filter(|_| self.devices.iter().any(|d|
+            d.id == id && d.is_reachable && d.is_paired && d.has_plugin("kdeconnect_share"))) else {
+            self.set_status(&id, "Phone unavailable", true);
+            return Task::none();
+        };
+        if sources.is_empty() || sources.iter().any(|s| Source::local(&s.uri).as_ref().ok() != Some(s)) {
+            self.set_status(&id, "File changed or missing. Choose files again.", true);
+            return Task::none();
+        }
+        let mut tasks = Vec::new();
+        for source in sources {
+            self.next_upload += 1;
+            let token = format!("{}-{}-{}", std::process::id(), crate::island::unix_ms(), self.next_upload);
+            let uri = source.uri.clone();
+            let history = &mut self.draft_mut(&id).uploads;
+            history.push_front(Upload { id: token.clone(), source, state: UploadState::Queued });
+            if history.len() > 50 {
+                if let Some(i) = history.iter().rposition(|u| matches!(u.state, UploadState::Sent | UploadState::Failed | UploadState::Unconfirmed)) {
+                    history.remove(i);
+                }
+            }
+            let backend = backend.clone();
+            let target = id.clone();
+            tasks.push(Task::perform(async move {
+                let state = match backend.share_tracked(&target, &uri, &token).await {
+                    Ok(true) => return Message::NoOp,
+                    Ok(false) => "unconfirmed",
+                    Err(e) => {
+                        log::warn!("Upload request failed: {e}");
+                        "unconfirmed"
+                    }
+                };
+                Message::UploadStatus(target, token, 0, 0, state.into())
+            }, |m| m).map(cosmic::Action::App));
+        }
+        self.set_status(&id, "Queued. See Device details for transfer history.", false);
+        Task::batch(tasks)
+    }
+
     fn sync_selected(&mut self) -> Task<Action<Message>> {
         let Some(device) = self.selected_device().filter(|d| d.is_reachable && d.is_paired).cloned()
         else { return Task::none() };
@@ -1839,6 +1900,9 @@ impl CosmicConnect {
             }
             ShareKind::File => {
                 body = body.push(crate::widgets::list_row(
+                    "camera-photo-symbolic", "Take a screenshot…", Message::Screenshot(device.id.clone()),
+                ));
+                body = body.push(crate::widgets::list_row(
                     "document-send-symbolic",
                     "Choose files to send…",
                     Message::ChooseFile(device.id.clone()),
@@ -2009,6 +2073,23 @@ impl CosmicConnect {
     ) -> Element<'a, Message> {
         let mut children: Vec<Element<Message>> = Vec::new();
 
+        if !draft.uploads.is_empty() {
+            children.push(crate::widgets::section_header("Outgoing files"));
+            for upload in &draft.uploads {
+                let mut line = row![
+                    text::caption(truncate_text(&upload.source.name, 20)).size(SIZE_CAPTION),
+                    container(row![]).width(Length::Fill),
+                    text::caption(upload.label()).size(SIZE_CAPTION)
+                ].spacing(6).align_y(Alignment::Center);
+                if device.is_reachable && matches!(upload.state, UploadState::Failed | UploadState::Unconfirmed | UploadState::Sent) {
+                    line = line.push(crate::widgets::text_button(
+                        if upload.state == UploadState::Failed { "Retry" } else { "Resend" },
+                        Message::RetryUpload(device.id.clone(), upload.id.clone()),
+                    ));
+                }
+                children.push(line.into());
+            }
+        }
         children.push(crate::widgets::section_header("Received files"));
         let files = self.received_files.get(&device.id);
         let files = files.map(|files| files.as_slice()).unwrap_or(&[]);
@@ -2310,6 +2391,20 @@ impl CosmicConnect {
         };
 
         content.push(self.render_home_header(device));
+        if let Some(first) = draft.dropped.first() {
+            let label = if draft.dropped.len() == 1 { truncate_text(&first.name, 36) }
+                else { format!("{} files", draft.dropped.len()) };
+            content.push(column![
+                text::caption(format!("Send {label} to {}?", device.name)),
+                row![
+                    crate::widgets::text_button("Cancel", Message::ConfirmFiles(device.id.clone(), false)),
+                    crate::widgets::text_button("Send", Message::ConfirmFiles(device.id.clone(), true)),
+                ].spacing(12),
+            ].spacing(6).into());
+        }
+        if let Some(job) = draft.uploads.iter().find(|u| matches!(u.state, UploadState::Sending(_))) {
+            content.push(text::caption(format!("Sending {} · {}", truncate_text(&job.source.name, 25), job.label())).into());
+        }
         if let Some(list) = self.render_device_list() {
             content.push(list);
         }
@@ -4206,6 +4301,38 @@ impl cosmic::Application for CosmicConnect {
             Message::ShareUrlChanged(device_id, value) => {
                 self.draft_mut(&device_id).share_url = value;
             }
+            Message::Screenshot(id) => {
+                return Task::perform(uploads::screenshot(), move |r| Message::ReviewFiles(id, r))
+                    .map(cosmic::Action::App);
+            }
+            Message::ReviewFiles(id, files) => {
+                if self.selected_device_id.as_ref() != Some(&id) { return Task::none(); }
+                self.draft_mut(&id).dropped.clear();
+                match files.and_then(|uris| uris.iter().map(|uri| Source::local(uri)).collect()) {
+                    Ok(files) => self.draft_mut(&id).dropped = files,
+                    Err(error) => self.set_status(&id, error, true),
+                }
+                self.popup_view = PopupView::Home;
+                if self.popup.is_none() { return self.update(Message::TogglePopup); }
+            }
+            Message::ConfirmFiles(id, send) => {
+                let files = std::mem::take(&mut self.draft_mut(&id).dropped);
+                if send && self.selected_device_id.as_ref() == Some(&id) {
+                    return self.queue_files(id, files);
+                }
+            }
+            Message::RetryUpload(id, token) => {
+                if let Some(job) = self.draft_mut(&id).uploads.iter().find(|u| u.id == token) {
+                    let file = job.source.clone();
+                    return self.queue_files(id, vec![file]);
+                }
+            }
+            Message::UploadStatus(id, token, sent, total, state) => {
+                if let Some(job) = self.drafts.get_mut(&id)
+                    .and_then(|d| d.uploads.iter_mut().find(|u| u.id == token)) {
+                    job.update(sent, total, &state);
+                }
+            }
             Message::ChooseFolder(device_id) => {
                 return Task::perform(pick_files(true), move |result| {
                     Message::FileChooserFinished(device_id, result)
@@ -4219,6 +4346,12 @@ impl cosmic::Application for CosmicConnect {
                 .map(cosmic::Action::App);
             }
             Message::FileChooserFinished(device_id, result) => match result {
+                Ok(ActionType::SendFiles(uris, _)) => {
+                    match uris.iter().map(|uri| Source::local(uri)).collect::<Result<Vec<_>, _>>() {
+                        Ok(files) => return self.queue_files(device_id, files),
+                        Err(error) => self.set_status(&device_id, error, true),
+                    }
+                }
                 Ok(action) => return self.update(Message::PerformAction(device_id, action)),
                 Err(error) => {
                     if error.to_lowercase().contains("cancel") {
@@ -5509,11 +5642,11 @@ impl cosmic::Application for CosmicConnect {
             }
             let tooltip_text = text::caption(tooltip_label).size(SIZE_CAPTION);
 
-            return self
+            return self.drop_zone(self
                 .core
                 .applet
                 .autosize_window(tooltip(button, tooltip_text, tooltip::Position::Top))
-                .into();
+                .into());
         }
 
         let icon_name = if reachable {
@@ -5558,7 +5691,7 @@ impl cosmic::Application for CosmicConnect {
             .width(Length::Shrink)
             .on_press_down(Message::TogglePopup);
 
-        self.core.applet.autosize_window(btn).into()
+        self.drop_zone(self.core.applet.autosize_window(btn).into())
     }
 
     fn view_window(&self, _id: Id) -> Element<'_, Self::Message> {
@@ -6217,6 +6350,11 @@ impl ShareSignalState {
                         ("battery", "refreshed") => return Message::RefreshDevices,
                         ("connectivity_report", "refreshed") => return Message::ConnectivityChanged(device_id),
                         ("mprisremote", "propertiesChanged") => return Message::RefreshPlayer(device_id),
+                        ("share", "uploadStatus") => {
+                            if let Ok((token, sent, total, state)) = msg.body().deserialize::<(String, u64, u64, String)>() {
+                                return Message::UploadStatus(device_id, token, sent, total, state);
+                            }
+                        }
                         ("share", "shareReceived") => {
                             if let Ok(file_path) = msg.body().deserialize::<String>() {
                                 return Message::FileReceived(device_id, file_path);

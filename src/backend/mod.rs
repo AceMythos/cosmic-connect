@@ -289,6 +289,23 @@ impl KdeConnectBackend {
         Ok(())
     }
 
+    pub async fn share_tracked(&self, id: &str, uri: &str, token: &str) -> Result<bool> {
+        let path = Self::plugin_path(id, "share");
+        match self.conn.call_method(
+            Some(KDE_CONNECT_SERVICE), path.as_str(), Some("org.kde.kdeconnect.device.share"),
+            "shareTracked", &(uri, token),
+        ).await {
+            Ok(_) => Ok(true),
+            // Retrying on a timeout could duplicate an upload that is already running.
+            Err(zbus::Error::MethodError(name, _, _))
+                if name.as_str() == "org.freedesktop.DBus.Error.UnknownMethod" => {
+                    self.share_files(id, &[uri.to_owned()]).await?;
+                    Ok(false)
+                }
+            Err(e) => Err(e),
+        }
+    }
+
     pub async fn share_files(&self, id: &str, files: &[String]) -> Result<()> {
         let p = Self::plugin_path(id, "share");
         self.conn.call_method(
