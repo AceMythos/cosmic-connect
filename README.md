@@ -121,6 +121,12 @@ The fork blocks KDE Connect's desktop notifications for file transfers and pairi
 `src/app.rs` -- applet lifecycle, per-device state and signal handling. A five-second
 device check handles reconnection and schedules periodic reconciliation.
 
+`src/recovery.rs` -- listens for wake-up and NetworkManager connectivity signals.
+If the selected phone is offline, the applet requests discovery and retries on
+regular device checks. After three short retries it returns to the normal
+discovery interval (30 seconds with the popup open, 120 seconds closed).
+The periodic checks still run if the system signals are unavailable.
+
 `src/uploads.rs` -- local file checks, screenshot capture and outgoing transfer state.
 
 `src/main.rs` -- runs the COSMIC applet loop.

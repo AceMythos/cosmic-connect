@@ -228,7 +228,7 @@ pub struct CosmicConnect {
     backend: Option<Arc<KdeConnectBackend>>,
     is_discovering: bool,
     auto_discovering: bool,
-    next_auto_discovery: Option<Instant>,
+    discovery: crate::recovery::Discovery,
     selected_device_id: Option<String>,
     popup_view: PopupView,
     device_list_open: bool,
@@ -287,6 +287,8 @@ pub enum Message {
     HelperWindowOpened(Id),
     BackendReady(Arc<KdeConnectBackend>),
     Poll,
+    Resumed,
+    NetworkReady,
     SetClipboardPreview(bool),
     Call(String, String, String),
     OpenSms(String),
@@ -4043,6 +4045,13 @@ impl cosmic::Application for CosmicConnect {
                     ))
                 };
             }
+            Message::Resumed | Message::NetworkReady => {
+                let resume = matches!(message, Message::Resumed);
+                if self.discovery.trigger(Instant::now(), resume) {
+                    log::info!("Refreshing devices after {}", if resume { "resume" } else { "network connection" });
+                    return self.update(Message::RefreshDevices);
+                }
+            }
             Message::Poll | Message::RefreshDevices => {
                 let force = matches!(message, Message::RefreshDevices);
                 if self.polling {
@@ -4257,21 +4266,12 @@ impl cosmic::Application for CosmicConnect {
                 let popup_open = self.popup.is_some();
                 tasks = tasks.chain(self.sync_selected());
 
-                let has_reachable = self.devices.iter().any(|d| d.is_reachable);
-                let now = Instant::now();
-                if has_reachable {
-                    self.auto_discovering = false;
-                    self.next_auto_discovery = None;
-                } else if self.next_auto_discovery.map_or(true, |t| now >= t) {
-                    log::debug!("No reachable devices, triggering auto-discovery");
-                    self.auto_discovering = true;
-                    self.next_auto_discovery = Some(
-                        now + if popup_open {
-                            DISCOVERY_INTERVAL_OPEN
-                        } else {
-                            DISCOVERY_INTERVAL_CLOSED
-                        },
-                    );
+                let online = self.selected_device().filter(|d| d.is_paired)
+                    .map_or_else(|| self.devices.iter().any(|d| d.is_reachable), |d| d.is_reachable);
+                self.auto_discovering = !online;
+                let interval = if popup_open { DISCOVERY_INTERVAL_OPEN } else { DISCOVERY_INTERVAL_CLOSED };
+                if self.discovery.due(Instant::now(), online, interval) {
+                    log::info!("Requesting device discovery while offline");
                     if let Some(backend) = self.backend.clone() {
                         tasks = tasks.chain(
                             Task::perform(
@@ -5832,7 +5832,13 @@ impl cosmic::Application for CosmicConnect {
                     Some((msg, state))
                 });
 
-                futures_util::stream::select(signals, notif_actions)
+                use crate::recovery::Event;
+                use futures_util::stream::select;
+                let recovery = select(
+                    Event::Resume.listen().map(|_| Message::Resumed),
+                    Event::Connected.listen().map(|_| Message::NetworkReady),
+                );
+                select(select(signals, notif_actions), recovery)
             });
 
             subscriptions.push(inner);
