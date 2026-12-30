@@ -471,6 +471,15 @@ fn notification_initial(notif: &Notification) -> String {
         .to_string()
 }
 
+fn is_usb_status(notif: &Notification) -> bool {
+    let app = notif.app_name.trim();
+    (app.eq_ignore_ascii_case("System UI") || app.eq_ignore_ascii_case("Android System"))
+        && [&notif.title, &notif.text, &notif.ticker].iter().any(|field| {
+            let text = field.trim().to_ascii_lowercase();
+            text.starts_with("usb debugging enabled") || text.starts_with("charging this device via usb")
+        })
+}
+
 fn is_android_hotspot_status(notif: &Notification) -> bool {
     notif.ongoing
         && notif.app_name.trim().eq_ignore_ascii_case("Android System")
@@ -4559,7 +4568,11 @@ impl cosmic::Application for CosmicConnect {
                     .and_then(|draft| draft.player.as_ref())
                     .is_some_and(|player| is_media_notification(&notif, Some(player)));
 
-                if notif.silent || is_android_hotspot_status(&notif) || media_notification {
+                let call_mirror = notif.reply_id.is_empty()
+                    && matches!(notif.app_name.trim(), "Phone" | "Contacts")
+                    && self.drafts.get(&device_id).and_then(|d| d.last_call.as_ref())
+                        .is_some_and(|(call, _)| at.max(*call).duration_since(at.min(*call)) <= Duration::from_secs(3));
+                if notif.silent || is_usb_status(&notif) || call_mirror || is_android_hotspot_status(&notif) || media_notification {
                     self.toast_requests.remove(&key);
                     let island_changed = self.remove_island_notification(&device_id, &public_id);
                     let mut tasks = if island_changed {
@@ -7120,6 +7133,36 @@ mod tests {
             &feed.actions[0].action,
             FeedActionKind::DismissNotification(id) if id == "7"
         ));
+    }
+
+    #[test]
+    fn usb_and_call_mirrors_stay_in_list_without_extra_alerts() {
+        for (name, title, seconds, alert) in [
+            ("System UI", "USB debugging enabled", 10, false),
+            ("System UI", "Charging this device via USB", 10, false),
+            ("System UI", "USB port overheating", 0, true),
+            ("Phone", "Test", 0, false),
+            ("Contacts", "Test", 1, false),
+            ("Phone", "Voicemail", 10, true),
+            ("Signal", "Test", 0, true),
+        ] {
+            let mut app = CosmicConnect::default();
+            app.island_enabled = true;
+            app.desktop_live_alerts = Some(false);
+            let mut n = phone_notification("42", "7");
+            n.app_name = name.into();
+            n.title = title.into();
+            let now = Instant::now();
+            let at = now + Duration::from_secs(seconds);
+            let draft = app.draft_mut("dev");
+            draft.last_call = Some((now, "Test".into()));
+            draft.pending.insert(n.id.clone(), at);
+            let _ = app.update(Message::PhoneNotificationFetched(
+                "dev".into(), n.id.clone(), at, Some(n),
+            ));
+            assert_eq!(app.drafts["dev"].notifications.len(), 1);
+            assert_eq!(app.island_notification.is_some(), alert, "{name}: {title}");
+        }
     }
 
     #[test]
