@@ -6436,7 +6436,14 @@ impl ShareSignalState {
                         ("connectivity_report", "refreshed") => return Message::ConnectivityChanged(device_id),
                         ("mprisremote", "propertiesChanged") => return Message::RefreshPlayer(device_id),
                         ("share", "uploadStatus") => {
-                            if let Ok((token, sent, total, state)) = msg.body().deserialize::<(String, u64, u64, String)>() {
+                            if let Ok((token, sent, total, state, _name)) =
+                                msg.body().deserialize::<(String, u64, u64, String, String)>()
+                            {
+                                return Message::UploadStatus(device_id, token, sent, total, state);
+                            }
+                            if let Ok((token, sent, total, state)) =
+                                msg.body().deserialize::<(String, u64, u64, String)>()
+                            {
                                 return Message::UploadStatus(device_id, token, sent, total, state);
                             }
                         }
