@@ -508,6 +508,21 @@ fn is_media_notification(notif: &Notification, player: Option<&PlayerInfo>) -> b
     !app.is_empty() && !player_name.is_empty() && app.eq_ignore_ascii_case(player_name)
 }
 
+/// True when the notifications daemon will surface this phone notification
+/// as an actionable Live Alert, so Connect must not also show its own banner.
+/// Mirrors the daemon's KDE notification filter: not silent, a reply id or a
+/// non-empty action (not ongoing), and some title or text.
+fn is_live_alert_notification(notif: &Notification) -> bool {
+    if notif.silent {
+        return false;
+    }
+    let has_reply = !notif.reply_id.trim().is_empty();
+    let has_action = !notif.internal_id.is_empty()
+        && notif.actions.iter().any(|action| !action.trim().is_empty());
+    (has_reply || (has_action && !notif.ongoing))
+        && (!notif.title.trim().is_empty() || !notif.text.trim().is_empty())
+}
+
 /// Android media notifications expose the full MediaSession action list with
 /// accessibility-length labels. Shorten the ones we know so the 428 px island
 /// card stays readable; unknown actions pass through untouched.
@@ -4596,6 +4611,23 @@ impl cosmic::Application for CosmicConnect {
                     return tasks;
                 }
 
+                if self.desktop_live_alerts == Some(true)
+                    && is_live_alert_notification(&notif)
+                {
+                    self.toast_requests.remove(&key);
+                    let stale = self.phone_toasts.remove(&key);
+                    if let (Some(id), Some(backend)) = (stale, self.backend.clone()) {
+                        return Task::perform(
+                            async move {
+                                let _ = backend.close_notification(id).await;
+                            },
+                            |_| Message::NoOp,
+                        )
+                        .map(cosmic::Action::App);
+                    }
+                    return Task::none();
+                }
+
                 if self.island_enabled && self.desktop_live_alerts == Some(false) {
                     self.toast_requests.remove(&key);
                     let stale = self.phone_toasts.remove(&key);
@@ -6597,9 +6629,10 @@ async fn pick_files(folder: bool) -> Result<ActionType, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        format_bytes, format_ms, is_media_notification, is_quiet_action, is_valid_url,
-        island_hide_key, island_notification_feed, parse_device_signal_path, truncate_text,
-        CosmicConnect, DeviceDraft, Message, PlayerInfo, PopupView, ShareKind,
+        format_bytes, format_ms, is_live_alert_notification, is_media_notification,
+        is_quiet_action, is_valid_url, island_hide_key, island_notification_feed,
+        parse_device_signal_path, phone_toast_key, truncate_text, CosmicConnect, DeviceDraft,
+        Message, PlayerInfo, PopupView, ShareKind,
     };
     use crate::island::{FeedActionKind, FeedActivity, FeedKind};
     use crate::model::{ActionType, Notification};
@@ -7186,6 +7219,61 @@ mod tests {
 
         assert!(app.island_notification.is_none());
         assert!(app.island_notification_queue.is_empty());
+    }
+
+    #[test]
+    fn live_alert_notifications_are_classified_like_the_daemon() {
+        let plain = phone_notification("1", "11");
+        assert!(!is_live_alert_notification(&plain));
+
+        let mut reply = plain.clone();
+        reply.reply_id = "reply-1".into();
+        assert!(is_live_alert_notification(&reply));
+
+        let mut action = plain.clone();
+        action.actions = vec!["Archive".into()];
+        assert!(is_live_alert_notification(&action));
+
+        let mut no_internal = action.clone();
+        no_internal.internal_id.clear();
+        assert!(!is_live_alert_notification(&no_internal));
+
+        let mut ongoing = action.clone();
+        ongoing.ongoing = true;
+        assert!(!is_live_alert_notification(&ongoing));
+
+        let mut silent = reply.clone();
+        silent.silent = true;
+        assert!(!is_live_alert_notification(&silent));
+
+        let mut blank = reply.clone();
+        blank.title.clear();
+        blank.text.clear();
+        assert!(!is_live_alert_notification(&blank));
+    }
+
+    #[test]
+    fn actionable_phone_notification_skips_banner_when_daemon_owns_live_alerts() {
+        let mut app = CosmicConnect::default();
+        app.island_enabled = true;
+        app.desktop_live_alerts = Some(true);
+        let mut notif = phone_notification("42", "7");
+        notif.reply_id = "reply-1".into();
+        let at = Instant::now();
+        app.draft_mut("dev").pending.insert(notif.id.clone(), at);
+
+        let _ = app.update(Message::PhoneNotificationFetched(
+            "dev".into(),
+            notif.id.clone(),
+            at,
+            Some(notif.clone()),
+        ));
+
+        assert_eq!(app.drafts["dev"].notifications, vec![notif]);
+        assert!(app.island_notification.is_none());
+        assert!(!app
+            .toast_requests
+            .contains_key(&phone_toast_key("dev", "42")));
     }
 
     #[test]
