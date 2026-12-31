@@ -1,6 +1,5 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
-use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use ashpd::desktop::file_chooser::SelectedFiles;
@@ -10,38 +9,43 @@ use cosmic::cosmic_config::{Config as CosmicConfig, ConfigGet, ConfigSet};
 use cosmic::iced::animation::{Animation, Easing};
 use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit, LineHeight, Wrapping};
 use cosmic::iced::core::Alignment;
-use cosmic::iced::gradient;
 use cosmic::iced::platform_specific::runtime::wayland::layer_surface::{
     IcedMargin, IcedOutput, SctkLayerSurfaceSettings,
 };
 use cosmic::iced::platform_specific::shell::commands::popup::destroy_popup;
 use cosmic::iced::runtime::platform_specific::wayland::layer_surface::Action as LayerSurfaceAction;
-use cosmic::iced::runtime::platform_specific::wayland::Action as WaylandAction;
+use cosmic::iced::runtime::platform_specific::wayland::{Action as WaylandAction, CornerRadius};
 use cosmic::iced::runtime::platform_specific::Action as PlatformAction;
 use cosmic::iced::time;
 use cosmic::iced::widget::Stack;
 use cosmic::iced::window::Id;
 use cosmic::iced::{
-    Background, Border, Color, Gradient, Length, Limits, Rectangle, Shadow, Subscription, Vector,
+    Background, Border, Color, Length, Limits, Rectangle, Subscription,
 };
 use cosmic::surface;
 use cosmic::theme;
-use cosmic::widget::autosize::autosize;
 use cosmic::widget::container as iced_container;
 use cosmic::widget::text_input;
 use cosmic::widget::{
-    button, column, container, divider, icon, progress_bar, row, scrollable, settings, slider,
-    text, toggler, tooltip,
+    button, column, container, icon, progress_bar, row, scrollable, settings, slider, text,
+    toggler, tooltip,
 };
 use cosmic::{Action, Element, Task};
 use cosmic::Application as _;
 use crate::uploads::{self, Source, State as UploadState, Upload};
 
 use crate::widgets::{
-    frosted_bg, on_overlay, BORDER_GLASS_ALPHA, CARD_LUM_DARKEN, OPACITY_CARD, OPACITY_COATING,
-    PRESSED_ALPHA, RADIUS_CARD, RADIUS_MD, SHADOW_PANEL_ALPHA, SIZE_BODY, SIZE_CAPTION,
-    SIZE_HEADING,
+    accent_button_class, accent_color, album_cover, destructive_color, flat_button_class,
+    glyph_icon, hairline, line_color, muted_color, muted_text_style,
+    on_accent_color, on_color, on_overlay, outline_button_class, phone_icon, seek_slider_class,
+    share_input_class, success_color, tab_button_class, themed_icon, themed_svg_icon,
+    Glyph, ICON_CAMERA_SVG, ICON_CHAT_SVG, ICON_CLIP_SVG, ICON_FILE_SVG,
+    ICON_FOLDER_SVG, ICON_LINK_SVG, ICON_MAIL_SVG, ICON_MUSIC_SVG, ICON_PING_SVG, ICON_RING_SVG,
+    ICON_SEND_SVG, ICON_TEXT_SVG, MEDIA_NEXT_SVG, MEDIA_PAUSE_SVG, MEDIA_PLAY_SVG, MEDIA_PREV_SVG,
+    RADIUS_LG, RADIUS_MD,
+    SIZE_BODY, SIZE_CAPTION,
 };
+use cosmic::font;
 use futures_util::stream::unfold;
 use futures_util::StreamExt;
 use zbus::{MatchRule, MessageStream};
@@ -89,8 +93,6 @@ const ISLAND_NOTIFICATION_HOLD: Duration = Duration::from_secs(6);
 const ISLAND_NOTIFICATION_QUEUE_MAX: usize = 3;
 const ISLAND_NOTIFICATION_ACTION_MAX: usize = 3;
 
-static POPUP_AUTOSIZE_ID: LazyLock<cosmic::widget::Id> =
-    LazyLock::new(|| cosmic::widget::Id::new("cosmic-connect-popup"));
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PopupView {
@@ -566,23 +568,6 @@ fn tone_chip_style(theme: &cosmic::Theme, tone: HeroTone) -> iced_container::Sty
     }
 }
 
-fn hero_card_style(theme: &cosmic::Theme, tone: HeroTone) -> iced_container::Style {
-    let color = tone_color(theme, tone);
-    iced_container::Style {
-        background: Some(Background::Color(frosted_bg(
-            theme,
-            CARD_LUM_DARKEN,
-            OPACITY_CARD,
-        ))),
-        border: Border {
-            radius: RADIUS_CARD.into(),
-            width: 1.0,
-            color: Color::from_rgba(color.r, color.g, color.b, 0.28),
-        },
-        ..Default::default()
-    }
-}
-
 fn tone_icon_chip<'a>(icon_name: &'a str, tone: HeroTone) -> Element<'a, Message> {
     container(icon::from_name(icon_name).size(20))
         .style(move |theme| tone_chip_style(theme, tone))
@@ -627,16 +612,152 @@ fn empty_state<'a>(icon_name: &'a str, title: &'a str, caption: &'a str) -> Elem
             container(icon::from_name(icon_name).size(28))
                 .style(|theme| tone_chip_style(theme, HeroTone::Accent))
                 .padding([10, 10]),
-            text::body(title).size(SIZE_BODY),
-            text::caption(caption).size(SIZE_CAPTION),
+            text::text(title).size(15.0).font(font::semibold()),
+            text::text(caption)
+                .size(12.0)
+                .class(theme::Text::Custom(muted_text_style)),
         ]
         .spacing(8)
         .align_x(Alignment::Center),
     )
-    .style(glass_card)
     .padding(24)
     .width(Length::Fill)
     .into()
+}
+
+fn popup_section<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    column![
+        hairline::<Message>(),
+        container(content.into())
+            .padding([16, 0])
+            .width(Length::Fill),
+    ]
+    .spacing(0)
+    .into()
+}
+
+fn popup_status_dot(active: bool) -> Element<'static, Message> {
+    container(row![])
+        .width(Length::Fixed(6.0))
+        .height(Length::Fixed(6.0))
+        .style(move |theme: &cosmic::Theme| iced_container::Style {
+            background: Some(Background::Color(if active {
+                success_color(theme)
+            } else {
+                on_overlay(theme, 0.45)
+            })),
+            border: Border {
+                radius: 3.0.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .into()
+}
+
+fn send_tab<'a>(
+    icon_svg: &'static [u8],
+    label: &'a str,
+    active: bool,
+    message: Message,
+) -> Element<'a, Message> {
+    let icon_color: fn(&cosmic::Theme) -> Color = if active { on_color } else { muted_color };
+    let label_style = if active {
+        theme::Text::Default
+    } else {
+        theme::Text::Custom(muted_text_style)
+    };
+    button::custom(
+        column![
+            container(
+                row![
+                    themed_svg_icon::<Message>(icon_svg, 15, icon_color),
+                    text::text(label).size(13.0).class(label_style),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .padding([8, 11]),
+            container(row![])
+                .width(Length::Fill)
+                .height(Length::Fixed(2.0))
+                .style(move |theme: &cosmic::Theme| iced_container::Style {
+                    background: Some(Background::Color(if active {
+                        accent_color(theme)
+                    } else {
+                        Color::TRANSPARENT
+                    })),
+                    ..Default::default()
+                }),
+        ]
+        .spacing(0)
+        .align_x(Alignment::Center),
+    )
+    .on_press(message)
+    .class(tab_button_class(active))
+    .padding(0)
+    .into()
+}
+
+fn composer_input<'a>(
+    placeholder: &'a str,
+    value: &'a str,
+    on_input: impl Fn(String) -> Message + 'a,
+) -> Element<'a, Message> {
+    text_input::text_input(placeholder, value)
+        .on_input(on_input)
+        .style(share_input_class())
+        .size(14.0)
+        .line_height(LineHeight::Absolute(18.0.into()))
+        .padding([12, 12])
+        .width(Length::Fill)
+        .into()
+}
+
+fn composer_send_button<'a>(message: Message) -> Element<'a, Message> {
+    let icon = iced_container(themed_svg_icon::<Message>(
+        ICON_SEND_SVG,
+        20,
+        on_accent_color,
+    ))
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .align_x(Alignment::Center)
+    .align_y(Alignment::Center);
+    button::custom(icon)
+        .on_press(message)
+        .class(accent_button_class(RADIUS_LG))
+        .padding(0)
+        .width(Length::Fixed(42.0))
+        .height(Length::Fixed(42.0))
+        .into()
+}
+
+fn composer_choice_button<'a>(
+    glyph: Glyph<'a>,
+    label: &'a str,
+    message: Message,
+) -> Element<'a, Message> {
+    let content = iced_container(
+        row![
+            glyph_icon::<Message>(glyph, 20, on_color),
+            text::text(label).size(13.0),
+        ]
+        .spacing(7)
+        .align_y(Alignment::Center),
+    )
+    .padding([0, 12])
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .align_x(Alignment::Center)
+    .align_y(Alignment::Center);
+    button::custom(content)
+        .on_press(message)
+        .class(outline_button_class(12.0))
+        .padding(0)
+        .height(Length::Fixed(42.0))
+        .width(Length::Fill)
+        .into()
 }
 
 fn load_compact_panel() -> bool {
@@ -1044,7 +1165,8 @@ impl CosmicConnect {
                     toggler(self.compact_panel).on_toggle(Message::SetCompactPanel),
                 ),
                 text::caption("Show only the device icon in the panel. Details stay in the popup.")
-                    .size(SIZE_CAPTION),
+                    .size(SIZE_CAPTION)
+                    .class(theme::Text::Custom(muted_text_style)),
                 settings::item(
                     "Fallback floating island",
                     toggler(self.island_enabled).on_toggle(Message::SetIslandEnabled),
@@ -1056,11 +1178,11 @@ impl CosmicConnect {
                         "Show Connect’s island when COSMIC Live Alerts is unavailable."
                     },
                 )
-                .size(SIZE_CAPTION),
+                .size(SIZE_CAPTION)
+                .class(theme::Text::Custom(muted_text_style)),
             ]
-            .spacing(4),
+            .spacing(6),
         )
-        .padding([12, 0, 4, 0])
         .width(Length::Fill)
         .into()
     }
@@ -1079,25 +1201,29 @@ impl CosmicConnect {
     }
 
     fn render_empty_header(&self) -> Element<'_, Message> {
-        let icon = container(icon::from_name("io.github.acemythos.Connect-symbolic").size(20))
-            .style(|theme| tone_chip_style(theme, HeroTone::Accent))
-            .padding([6, 6]);
-        let identity = column![
-            text::body("COSMIC Connect").size(SIZE_BODY),
-            text::caption("No device selected").size(SIZE_CAPTION),
-        ]
-        .spacing(1);
-        container(row![icon, identity].spacing(9).align_y(Alignment::Center))
-            .style(glass_card)
-            .padding([10, 12])
-            .width(Length::Fill)
-            .into()
+        container(
+            row![
+                phone_icon::<Message>(),
+                column![
+                    text::text("COSMIC Connect").size(18.0).font(font::semibold()),
+                    text::text("No device selected")
+                        .size(12.0)
+                        .class(theme::Text::Custom(muted_text_style)),
+                ]
+                .spacing(2)
+                .align_x(Alignment::Start),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+        )
+        .padding([16, 0])
+        .width(Length::Fill)
+        .into()
     }
 
     fn render_home_header<'a>(&'a self, device: &'a Device) -> Element<'a, Message> {
         let draft = self.drafts.get(&device.id);
         let connectivity = draft.and_then(|draft| draft.connectivity.as_ref());
-        let dot = if device.is_reachable { "●" } else { "○" };
         let status = if device.is_reachable {
             "Connected"
         } else if device.is_paired {
@@ -1107,79 +1233,71 @@ impl CosmicConnect {
         };
         let multiple = self.devices.len() > 1;
 
-        let mut identity = row![
-            container(icon::from_name(device.device_type.icon_name()).size(18))
-                .style(|theme| tone_chip_style(theme, HeroTone::Accent))
-                .padding([6, 6]),
-            column![
-                text::body(truncate_text(&device.name, 10)).size(SIZE_BODY),
+        let name = text::text(device.name.as_str())
+            .size(18.0)
+            .font(font::semibold())
+            .wrapping(Wrapping::None)
+            .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)));
+        let status_row = row![
+            popup_status_dot(device.is_reachable),
+            text::text(status)
+                .size(12.0)
+                .class(theme::Text::Custom(muted_text_style)),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+        let identity_column = column![name, status_row]
+            .spacing(0)
+            .align_x(Alignment::Start)
+            .width(Length::Fill);
+
+        let identity: Element<Message> = if multiple {
+            let chevron = if self.device_list_open {
+                "go-down-symbolic"
+            } else {
+                "go-next-symbolic"
+            };
+            button::custom(
                 row![
-                    text::caption(dot).size(SIZE_CAPTION),
-                    text::caption(status).size(SIZE_CAPTION),
+                    identity_column,
+                    themed_icon::<Message>(chevron, 14, muted_color),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center)
+                .width(Length::Fill),
+            )
+            .on_press(Message::ToggleDeviceList)
+            .class(flat_button_class(10.0))
+            .padding(0)
+            .width(Length::Fill)
+            .into()
+        } else {
+            identity_column.into()
+        };
+
+        let mut metrics = row![].spacing(12).align_y(Alignment::Center);
+        if let Some(conn) = connectivity {
+            metrics = metrics.push(
+                row![
+                    crate::widgets::network_bars_icon::<Message>(),
+                    text::text(conn.network_type.as_str())
+                        .size(12.0)
+                        .class(theme::Text::Custom(muted_text_style)),
                 ]
                 .spacing(5)
                 .align_y(Alignment::Center),
-            ]
-            .spacing(1),
-        ]
-        .spacing(9)
-        .align_y(Alignment::Center);
-
-        if multiple {
-            identity = identity.push(
-                icon::from_name(if self.device_list_open {
-                    "pan-down-symbolic"
-                } else {
-                    "pan-end-symbolic"
-                })
-                .size(12),
             );
         }
-
-        let identity_elem: Element<Message> = if multiple {
-            button::custom(identity)
-                .on_press(Message::ToggleDeviceList)
-                .padding(0)
-                .class(theme::Button::Text)
-                .into()
-        } else {
-            identity.into()
-        };
-
-        let mut metrics = row![].spacing(8).align_y(Alignment::Center);
         if let Some(battery) = &device.battery {
-            metrics = metrics.push(metric_chip(
-                crate::widgets::battery_icon(battery.charge, battery.is_charging),
-                format!("{}%", battery.charge),
-            ));
-        }
-        if let Some(conn) = connectivity {
-            metrics = metrics.push(metric_chip(
-                crate::widgets::network_icon(&conn.network_type),
-                format!(
-                    "{} {}",
-                    conn.network_type,
-                    signal_bars(conn.signal_strength)
-                ),
-            ));
+            metrics = metrics.push(text::text(format!("{}%", battery.charge)).size(14.0));
         }
 
         container(
-            row![
-                identity_elem,
-                container(row![]).width(Length::Fill),
-                metrics,
-                crate::widgets::icon_button(
-                    "view-refresh-symbolic",
-                    "Refresh devices",
-                    Message::RefreshDevices,
-                ),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
+            row![phone_icon::<Message>(), identity, metrics]
+                .spacing(12)
+                .align_y(Alignment::Center),
         )
-        .style(glass_card)
-        .padding([10, 12])
+        .padding([16, 0])
         .width(Length::Fill)
         .into()
     }
@@ -1187,7 +1305,6 @@ impl CosmicConnect {
     fn render_device_card<'a>(&'a self, device: &'a Device) -> Element<'a, Message> {
         let draft = self.drafts.get(&device.id);
         let connectivity = draft.and_then(|draft| draft.connectivity.as_ref());
-        let dot = if device.is_reachable { "●" } else { "○" };
         let status = if device.is_reachable {
             "Connected · reachable"
         } else if device.is_paired {
@@ -1224,15 +1341,19 @@ impl CosmicConnect {
                     .style(|theme| tone_chip_style(theme, HeroTone::Accent))
                     .padding([8, 8]),
                 column![
-                    text::body(truncate_text(&device.name, 20)).size(SIZE_HEADING),
+                    text::text(truncate_text(&device.name, 20))
+                        .size(17.0)
+                        .font(font::semibold()),
                     row![
-                        text::caption(dot).size(SIZE_CAPTION),
-                        text::caption(status).size(SIZE_CAPTION),
+                        popup_status_dot(device.is_reachable),
+                        text::text(status)
+                            .size(12.0)
+                            .class(theme::Text::Custom(muted_text_style)),
                     ]
-                    .spacing(5)
+                    .spacing(6)
                     .align_y(Alignment::Center),
                 ]
-                .spacing(1),
+                .spacing(2),
             ]
             .spacing(10)
             .align_y(Alignment::Center),
@@ -1240,14 +1361,14 @@ impl CosmicConnect {
         ]
         .spacing(10);
         if let Some(updated) = self.last_sync_label() {
-            body = body.push(text::caption(updated).size(SIZE_CAPTION));
+            body = body.push(
+                text::text(updated)
+                    .size(12.0)
+                    .class(theme::Text::Custom(muted_text_style)),
+            );
         }
 
-        container(body)
-            .style(glass_card)
-            .padding([12, 14])
-            .width(Length::Fill)
-            .into()
+        popup_section(body)
     }
 
     fn render_device_rows(&self) -> Element<'_, Message> {
@@ -1263,10 +1384,7 @@ impl CosmicConnect {
             ));
         }
 
-        container(column::with_children(rows).spacing(4))
-            .padding([0, 0])
-            .width(Length::Fill)
-            .into()
+        column::with_children(rows).spacing(2).into()
     }
 
     fn render_device_list(&self) -> Option<Element<'_, Message>> {
@@ -1274,15 +1392,24 @@ impl CosmicConnect {
             return None;
         }
 
-        Some(self.render_device_rows())
+        Some(
+            column![
+                hairline::<Message>(),
+                container(self.render_device_rows())
+                    .padding([8, 0, 12, 0])
+                    .width(Length::Fill),
+            ]
+            .spacing(0)
+            .into(),
+        )
     }
 
     fn render_action_grid<'a>(&'a self, device: &'a Device) -> Element<'a, Message> {
-        let mut actions: Vec<(&'static str, &'static str, Message, bool)> = Vec::new();
+        let mut actions: Vec<(Glyph<'static>, &'static str, Message, bool)> = Vec::new();
 
         if device.is_reachable && device.has_plugin("kdeconnect_sftp") {
             actions.push((
-                "folder-symbolic",
+                Glyph::Svg(ICON_FOLDER_SVG),
                 "Files",
                 Message::PerformAction(device.id.clone(), ActionType::BrowseFiles),
                 false,
@@ -1290,7 +1417,7 @@ impl CosmicConnect {
         }
         if device.is_reachable && device.has_plugin("kdeconnect_findmyphone") {
             actions.push((
-                "notification-alert-symbolic",
+                Glyph::Svg(ICON_RING_SVG),
                 "Ring",
                 Message::PerformAction(device.id.clone(), ActionType::Ring),
                 false,
@@ -1298,7 +1425,7 @@ impl CosmicConnect {
         }
         if device.is_reachable && device.has_plugin("kdeconnect_ping") {
             actions.push((
-                "emblem-important-symbolic",
+                Glyph::Svg(ICON_PING_SVG),
                 "Ping",
                 Message::PerformAction(device.id.clone(), ActionType::Ping),
                 false,
@@ -1306,61 +1433,80 @@ impl CosmicConnect {
         }
         if device.is_reachable && device.has_plugin("kdeconnect_clipboard") {
             actions.push((
-                "edit-paste-symbolic",
+                Glyph::Svg(ICON_CLIP_SVG),
                 "Clipboard",
                 Message::PerformAction(device.id.clone(), ActionType::SendClipboard),
                 false,
             ));
         }
-        if device.is_paired && device.is_reachable && device.loaded_plugins.iter().any(|p| p == "kdeconnect_sms") {
-            actions.push(("mail-message-new-symbolic", "Messages", Message::OpenSms(device.id.clone()), false));
+        if device.is_paired
+            && device.is_reachable
+            && device.loaded_plugins.iter().any(|p| p == "kdeconnect_sms")
+        {
+            actions.push((
+                Glyph::Svg(ICON_CHAT_SVG),
+                "Messages",
+                Message::OpenSms(device.id.clone()),
+                false,
+            ));
         }
         if device.pair_state == 0 && !device.is_paired {
             actions.push((
-                "insert-link-symbolic",
+                Glyph::Svg(ICON_LINK_SVG),
                 "Pair",
                 Message::PerformAction(device.id.clone(), ActionType::Pair),
                 false,
             ));
         }
 
-        let mut rows: Vec<Element<Message>> = Vec::new();
-        for chunk in actions.chunks(2) {
-            let mut action_row = row![].spacing(6);
-            for (icon_name, label, message, active) in chunk {
-                action_row = action_row.push(crate::widgets::quick_action_btn(
-                    icon_name,
-                    label,
-                    message.clone(),
-                    *active,
-                ));
-            }
-            if chunk.len() == 1 {
-                action_row = action_row.push(container(row![]).width(Length::Fill));
-            }
-            rows.push(action_row.into());
-        }
-
-        let body: Element<Message> = if rows.is_empty() {
+        let body: Element<Message> = if actions.is_empty() {
             container(
-                text::caption("No quick actions available for this device.").size(SIZE_CAPTION),
+                text::text("No quick actions available for this device.")
+                    .size(12.0)
+                    .class(theme::Text::Custom(muted_text_style)),
             )
-            .style(glass_card)
-            .padding([10, 12])
+            .padding([12, 0])
             .width(Length::Fill)
             .into()
         } else {
-            column::with_children(rows).spacing(6).into()
+            let mut grid = row![].spacing(0).align_y(Alignment::Center);
+            let count = actions.len();
+            for (glyph, label, message, active) in actions {
+                grid = grid.push(crate::widgets::quick_action_btn(
+                    glyph, label, message, active,
+                ));
+            }
+            for _ in count..5 {
+                grid = grid.push(
+                    container(row![])
+                        .width(Length::Fill)
+                        .height(Length::Shrink),
+                );
+            }
+            container(grid)
+                .padding([8, 0])
+                .width(Length::Fill)
+                .into()
         };
 
-        let mut content = column![crate::widgets::section_header("Actions")];
-        if let Some((_, label)) = self.drafts.get(&device.id).and_then(|d| d.last_call.as_ref())
-            .filter(|(at, _)| at.elapsed() < Duration::from_secs(60)) {
-            content = content.push(text::caption(label.clone()).size(SIZE_CAPTION));
+        let mut content = column![hairline::<Message>(), body].spacing(0);
+        if let Some((_, label)) = self
+            .drafts
+            .get(&device.id)
+            .and_then(|d| d.last_call.as_ref())
+            .filter(|(at, _)| at.elapsed() < Duration::from_secs(60))
+        {
+            content = content.push(
+                container(
+                    text::text(label.clone())
+                        .size(12.0)
+                        .class(theme::Text::Custom(muted_text_style)),
+                )
+                .padding([0, 0, 8, 0])
+                .width(Length::Fill),
+            );
         }
-        content.push(body)
-            .spacing(4)
-            .into()
+        content.into()
     }
 
     fn render_other_devices_section(&self) -> Option<Element<'_, Message>> {
@@ -1377,10 +1523,8 @@ impl CosmicConnect {
             return None;
         }
 
-        let mut children: Vec<Element<Message>> = Vec::new();
-        children.push(divider::horizontal::default().into());
-        children.push(crate::widgets::section_header("Other devices"));
-
+        let mut children: Vec<Element<Message>> =
+            vec![crate::widgets::section_header("Other devices")];
         for device in others {
             children.push(crate::widgets::paired_device_row(
                 device.device_type.icon_name(),
@@ -1392,7 +1536,7 @@ impl CosmicConnect {
             ));
         }
 
-        Some(column::with_children(children).spacing(4).into())
+        Some(popup_section(column::with_children(children).spacing(2)))
     }
 
     fn render_unpair_confirmation<'a>(&'a self, device: &'a Device) -> Element<'a, Message> {
@@ -1419,7 +1563,7 @@ impl CosmicConnect {
             .spacing(8)
             .align_x(Alignment::Center),
         )
-        .style(glass_card)
+        .class(theme::Container::Primary)
         .padding(12)
         .width(Length::Fill)
         .into()
@@ -1434,7 +1578,11 @@ impl CosmicConnect {
         let display_position = self
             .drafts
             .get(&device.id)
-            .map(|draft| draft.seek_preview.unwrap_or_else(|| draft.position(player, Instant::now())))
+            .map(|draft| {
+                draft
+                    .seek_preview
+                    .unwrap_or_else(|| draft.position(player, Instant::now()))
+            })
             .unwrap_or(player.position)
             .clamp(0, track_length);
         let progress = if track_length > 0 {
@@ -1442,35 +1590,75 @@ impl CosmicConnect {
         } else {
             0.0
         };
-        let subtitle = match (player.artist.as_str(), player.album.as_str()) {
-            ("", "") => String::new(),
-            ("", album) => album.to_string(),
-            (artist, "") => artist.to_string(),
-            (artist, album) => format!("{artist} · {album}"),
+        let subtitle = if !player.artist.trim().is_empty() {
+            player.artist.as_str()
+        } else {
+            player.album.as_str()
         };
 
-        let mut body = column![
-            row![
-                tone_icon_chip("audio-x-generic-symbolic", HeroTone::Accent),
-                tone_badge(
-                    if player.is_playing {
-                        "PLAYING"
-                    } else {
-                        "PAUSED"
-                    },
-                    HeroTone::Accent,
-                ),
-                container(row![]).width(Length::Fill),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-            text::body(player.title.as_str()).size(SIZE_HEADING),
-        ]
-        .spacing(6);
+        let title = text::text(player.title.as_str())
+            .size(17.0)
+            .font(font::semibold())
+            .wrapping(Wrapping::None)
+            .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)));
+        let mut meta = column![title]
+            .spacing(0)
+            .align_x(Alignment::Start)
+            .width(Length::Fill);
 
         if !subtitle.is_empty() {
-            body = body.push(text::caption(subtitle).size(SIZE_CAPTION));
+            let subtitle = text::text(subtitle)
+                .size(13.0)
+                .line_height(LineHeight::Absolute(17.0.into()))
+                .wrapping(Wrapping::Word)
+                .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(2)))
+                .class(theme::Text::Custom(muted_text_style));
+            meta = meta.push(
+                container(subtitle)
+                    .padding([2, 0, 4, 0])
+                    .width(Length::Fill),
+            );
         }
+
+        if !player.player.is_empty() {
+            let source_label = row![
+                themed_svg_icon::<Message>(ICON_MUSIC_SVG, 13, muted_color),
+                text::text(player.player.as_str())
+                    .size(12.0)
+                    .class(theme::Text::Custom(muted_text_style)),
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center);
+
+            let source: Element<Message> = if device.is_reachable {
+                if let Some(next) = next_player(player) {
+                    tooltip(
+                        button::custom(source_label)
+                            .on_press(Message::SelectPlayer(device.id.clone(), next))
+                            .class(flat_button_class(6.0))
+                            .padding([0, 2]),
+                        "Switch player",
+                        tooltip::Position::Top,
+                    )
+                    .into()
+                } else {
+                    source_label.into()
+                }
+            } else {
+                source_label.into()
+            };
+
+            meta = meta.push(source);
+        }
+
+        let cover = album_cover::<Message>(if player.album_art_path.is_empty() {
+            None
+        } else {
+            Some(player.album_art_path.as_str())
+        });
+        let top_row = row![cover, meta]
+            .spacing(13)
+            .align_y(Alignment::Center);
 
         let progress_control: Element<Message> = if player.can_seek && track_length > 0 {
             let slider_length = track_length.min(i32::MAX as i64) as i32;
@@ -1481,7 +1669,11 @@ impl CosmicConnect {
             })
             .on_release(Message::SeekCommit(device.id.clone()))
             .step(1000_i32)
+            .height(20)
+            .handle_height(12)
+            .handle_width(12)
             .width(Length::Fill)
+            .class(seek_slider_class())
             .into()
         } else {
             progress_bar::determinate_linear(progress)
@@ -1490,92 +1682,72 @@ impl CosmicConnect {
                 .into()
         };
 
-        body = body.push(
-            column![
+        let track = container(
+            row![
+                text::text(format_ms(display_position))
+                    .size(12.0)
+                    .class(theme::Text::Custom(muted_text_style)),
                 progress_control,
-                row![
-                    text::caption(format!(
-                        "{} / {}",
-                        format_ms(display_position),
-                        format_ms(track_length)
-                    ))
-                    .size(SIZE_CAPTION),
-                    container(row![]).width(Length::Fill),
-                ]
-                .spacing(4)
-                .align_y(Alignment::Center),
+                text::text(format_ms(track_length))
+                    .size(12.0)
+                    .class(theme::Text::Custom(muted_text_style)),
             ]
-            .spacing(4),
-        );
+            .spacing(10)
+            .align_y(Alignment::Center),
+        )
+        .padding([8, 0, 4, 0])
+        .width(Length::Fill);
 
+        let mut body = column![top_row, track].spacing(0);
         if device.is_reachable {
-            let mut controls = row![
+            let controls = row![
                 crate::widgets::media_button(
-                    "media-skip-backward-symbolic",
+                    Glyph::Svg(MEDIA_PREV_SVG),
                     "Previous",
                     Message::MediaAction(device.id.clone(), "Previous".into()),
                     false,
                 ),
                 crate::widgets::media_button(
-                    if player.is_playing {
-                        "media-playback-pause-symbolic"
+                    Glyph::Svg(if player.is_playing {
+                        MEDIA_PAUSE_SVG
                     } else {
-                        "media-playback-start-symbolic"
-                    },
+                        MEDIA_PLAY_SVG
+                    }),
                     if player.is_playing { "Pause" } else { "Play" },
                     Message::MediaAction(device.id.clone(), "PlayPause".into()),
                     true,
                 ),
                 crate::widgets::media_button(
-                    "media-skip-forward-symbolic",
+                    Glyph::Svg(MEDIA_NEXT_SVG),
                     "Next",
                     Message::MediaAction(device.id.clone(), "Next".into()),
                     false,
                 ),
             ]
-            .spacing(6)
+            .spacing(20)
             .align_y(Alignment::Center);
-
-            controls = controls.push(container(row![]).width(Length::Fill));
-
-            if !player.player.is_empty() {
-                if let Some(next) = next_player(player) {
-                    controls = controls.push(crate::widgets::pill_button(
-                        "audio-x-generic-symbolic",
-                        player.player.as_str(),
-                        Message::SelectPlayer(device.id.clone(), next),
-                        false,
-                    ));
-                } else {
-                    controls = controls.push(
-                        container(
-                            row![
-                                icon::from_name("audio-x-generic-symbolic").size(14),
-                                text::caption(player.player.as_str()).size(SIZE_CAPTION),
-                            ]
-                            .spacing(4)
-                            .align_y(Alignment::Center),
-                        )
-                        .style(|theme| tone_chip_style(theme, HeroTone::Accent))
-                        .padding([4, 8]),
-                    );
-                }
-            }
-
-            body = body.push(controls);
+            body = body.push(
+                container(controls)
+                    .width(Length::Fill)
+                    .align_x(Alignment::Center),
+            );
         } else {
-            body = body.push(text::caption("Device offline").size(SIZE_CAPTION));
+            body = body.push(
+                container(
+                    text::text("Device offline")
+                        .size(12.0)
+                        .class(theme::Text::Custom(muted_text_style)),
+                )
+                .width(Length::Fill)
+                .align_x(Alignment::Center),
+            );
         }
 
-        container(body)
-            .style(move |theme| hero_card_style(theme, HeroTone::Accent))
-            .padding([12, 12])
-            .width(Length::Fill)
-            .into()
+        popup_section(body)
     }
 
     fn render_pairing_hero<'a>(&'a self, device: &'a Device) -> Element<'a, Message> {
-        container(
+        popup_section(
             column![
                 row![
                     tone_icon_chip("dialog-warning-symbolic", HeroTone::Warning),
@@ -1584,8 +1756,10 @@ impl CosmicConnect {
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
-                text::body("Pairing request").size(SIZE_HEADING),
-                text::caption(format!("{} wants to pair", device.name)).size(SIZE_CAPTION),
+                text::text("Pairing request").size(17.0).font(font::semibold()),
+                text::text(format!("{} wants to pair", device.name))
+                    .size(13.0)
+                    .class(theme::Text::Custom(muted_text_style)),
                 row![
                     crate::widgets::pill_button(
                         "emblem-ok-symbolic",
@@ -1604,10 +1778,6 @@ impl CosmicConnect {
             ]
             .spacing(8),
         )
-        .style(move |theme| hero_card_style(theme, HeroTone::Warning))
-        .padding([12, 12])
-        .width(Length::Fill)
-        .into()
     }
 
     fn render_transfer_hero<'a>(&'a self, file: &'a ReceivedFile) -> Element<'a, Message> {
@@ -1628,7 +1798,7 @@ impl CosmicConnect {
             format!("{}%", file.progress)
         };
 
-        container(
+        popup_section(
             column![
                 row![
                     tone_icon_chip("document-save-symbolic", HeroTone::Success),
@@ -1637,18 +1807,18 @@ impl CosmicConnect {
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
-                text::body(format!("Receiving {name}")).size(SIZE_HEADING),
-                text::caption(detail).size(SIZE_CAPTION),
+                text::text(format!("Receiving {name}"))
+                    .size(17.0)
+                    .font(font::semibold()),
+                text::text(detail)
+                    .size(13.0)
+                    .class(theme::Text::Custom(muted_text_style)),
                 progress_bar::determinate_linear((file.progress as f32 / 100.0).clamp(0.0, 1.0))
                     .width(Length::Fill)
                     .girth(4),
             ]
             .spacing(8),
         )
-        .style(move |theme| hero_card_style(theme, HeroTone::Success))
-        .padding([12, 12])
-        .width(Length::Fill)
-        .into()
     }
 
     fn render_idle_hero<'a>(&'a self, device: &'a Device) -> Element<'a, Message> {
@@ -1683,7 +1853,7 @@ impl CosmicConnect {
             ));
         }
 
-        container(
+        popup_section(
             column![
                 row![
                     tone_icon_chip(device.device_type.icon_name(), tone),
@@ -1692,16 +1862,16 @@ impl CosmicConnect {
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
-                text::body(truncate_text(&device.name, 20)).size(SIZE_HEADING),
-                text::caption(status).size(SIZE_CAPTION),
+                text::text(truncate_text(&device.name, 20))
+                    .size(17.0)
+                    .font(font::semibold()),
+                text::text(status)
+                    .size(13.0)
+                    .class(theme::Text::Custom(muted_text_style)),
                 metrics,
             ]
             .spacing(8),
         )
-        .style(move |theme| hero_card_style(theme, tone))
-        .padding([12, 12])
-        .width(Length::Fill)
-        .into()
     }
 
     fn render_contextual_hero<'a>(
@@ -1783,17 +1953,15 @@ impl CosmicConnect {
         if is_selected && !notif.reply_id.is_empty() {
             card = card.push(
                 row![
-                    text_input::text_input("Reply to this notification…", &draft.notify_reply_text)
-                        .on_input({
-                            let did = device.id.clone();
-                            move |value| Message::NotifyReplyChanged(did.clone(), value)
-                        })
-                        .width(Length::Fill),
+                    composer_input("Reply to this notification…", &draft.notify_reply_text, {
+                        let did = device.id.clone();
+                        move |value| Message::NotifyReplyChanged(did.clone(), value)
+                    }),
                     crate::widgets::pill_button(
-                        "document-send-symbolic",
+                        "mail-send-symbolic",
                         "Send",
                         Message::SendNotifyReply(device.id.clone(), notif.internal_id.clone(),),
-                        false,
+                        true,
                     ),
                 ]
                 .spacing(6)
@@ -1802,7 +1970,7 @@ impl CosmicConnect {
         }
 
         container(card)
-            .style(glass_card)
+            .class(theme::Container::Primary)
             .padding([10, 12])
             .width(Length::Fill)
             .into()
@@ -1831,19 +1999,15 @@ impl CosmicConnect {
     }
 
     fn render_home_notifications_row<'a>(&'a self, draft: &'a DeviceDraft) -> Element<'a, Message> {
-        let count = draft.notifications.len();
-        let label = if count == 1 {
-            "1 notification".to_string()
-        } else {
-            format!("{count} notifications")
-        };
+        let count = draft.notifications.len().to_string();
         crate::widgets::nav_row(
-            "mail-unread-symbolic",
-            label,
-            "View all".to_string(),
+            Glyph::Svg(ICON_MAIL_SVG),
+            "Notifications".to_string(),
+            count,
             Message::SetPopupView(PopupView::Alerts),
         )
     }
+
 
     fn render_composer<'a>(
         &'a self,
@@ -1855,108 +2019,111 @@ impl CosmicConnect {
         }
 
         let mode = draft.composer_mode;
-        let chips = row![
-            crate::widgets::pill_button(
-                "edit-symbolic",
+        let tabs = row![
+            text::text("Send").size(15.0).font(font::semibold()),
+            container(row![]).width(Length::Fill),
+            send_tab(
+                ICON_TEXT_SVG,
                 "Text",
-                Message::SelectShareKind(device.id.clone(), ShareKind::Text),
                 mode == ShareKind::Text,
+                Message::SelectShareKind(device.id.clone(), ShareKind::Text),
             ),
-            crate::widgets::pill_button(
-                "insert-link-symbolic",
+            send_tab(
+                ICON_LINK_SVG,
                 "URL",
-                Message::SelectShareKind(device.id.clone(), ShareKind::Url),
                 mode == ShareKind::Url,
+                Message::SelectShareKind(device.id.clone(), ShareKind::Url),
             ),
-            crate::widgets::pill_button(
-                "document-send-symbolic",
+            send_tab(
+                ICON_FILE_SVG,
                 "File",
-                Message::SelectShareKind(device.id.clone(), ShareKind::File),
                 mode == ShareKind::File,
+                Message::SelectShareKind(device.id.clone(), ShareKind::File),
             ),
         ]
         .spacing(4)
-        .align_y(Alignment::Center);
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
 
-        let mut body = column![
-            text::caption(format!("Send to {}", truncate_text(&device.name, 24)))
-                .size(SIZE_CAPTION),
-            chips,
-        ]
-        .spacing(8);
+        let mut body = column![tabs].spacing(8);
 
         match mode {
             ShareKind::Text => {
                 body = body.push(
                     row![
-                        text_input::text_input("Message to send…", &draft.share_text)
-                            .on_input({
-                                let did = device.id.clone();
-                                move |value| Message::ShareTextChanged(did.clone(), value)
-                            })
-                            .width(Length::Fill),
-                        crate::widgets::pill_button(
-                            "document-send-symbolic",
-                            "Send",
-                            Message::SendShareText(device.id.clone()),
-                            false,
-                        ),
+                        composer_input("Type a message…", &draft.share_text, {
+                            let did = device.id.clone();
+                            move |value| Message::ShareTextChanged(did.clone(), value)
+                        }),
+                        composer_send_button(Message::SendShareText(device.id.clone())),
                     ]
-                    .spacing(6)
+                    .spacing(9)
                     .align_y(Alignment::Center),
                 );
             }
             ShareKind::Url => {
                 body = body.push(
                     row![
-                        text_input::text_input("https://…", &draft.share_url)
-                            .on_input({
-                                let did = device.id.clone();
-                                move |value| Message::ShareUrlChanged(did.clone(), value)
-                            })
-                            .width(Length::Fill),
-                        crate::widgets::pill_button(
-                            "document-send-symbolic",
-                            "Send",
-                            Message::SendShareUrl(device.id.clone()),
-                            false,
-                        ),
+                        composer_input("https://…", &draft.share_url, {
+                            let did = device.id.clone();
+                            move |value| Message::ShareUrlChanged(did.clone(), value)
+                        }),
+                        composer_send_button(Message::SendShareUrl(device.id.clone())),
                     ]
-                    .spacing(6)
+                    .spacing(9)
                     .align_y(Alignment::Center),
                 );
                 if !draft.share_url.trim().is_empty() && !is_valid_url(&draft.share_url) {
                     body = body.push(
                         container(text::caption("Enter a valid http(s) URL").size(SIZE_CAPTION))
                             .style(|theme| iced_container::Style {
-                                text_color: Some(crate::widgets::destructive_color(theme)),
+                                text_color: Some(destructive_color(theme)),
                                 ..Default::default()
                             }),
                     );
                 }
             }
             ShareKind::File => {
-                body = body.push(crate::widgets::list_row(
-                    "camera-photo-symbolic", "Take a screenshot…", Message::Screenshot(device.id.clone()),
-                ));
-                body = body.push(crate::widgets::list_row(
-                    "document-send-symbolic",
-                    "Choose files to send…",
-                    Message::ChooseFile(device.id.clone()),
-                ));
-                body = body.push(text::caption("PC folders: allow this device to read, write and delete files, including subfolders.").size(SIZE_CAPTION))
-                    .push(crate::widgets::list_row("folder-open-symbolic", "Allow access to a folder…", Message::ChooseFolder(device.id.clone())))
-                    .push(crate::widgets::list_row("changes-prevent-symbolic", "Revoke all PC folder access", Message::PerformAction(device.id.clone(), ActionType::RevokeFolders)));
+                body = body.push(
+                    row![
+                        composer_choice_button(
+                            Glyph::Svg(ICON_CAMERA_SVG),
+                            "Screenshot",
+                            Message::Screenshot(device.id.clone()),
+                        ),
+                        composer_choice_button(
+                            Glyph::Svg(ICON_FOLDER_SVG),
+                            "Choose files…",
+                            Message::ChooseFile(device.id.clone()),
+                        ),
+                    ]
+                    .spacing(9)
+                    .align_y(Alignment::Center),
+                );
+                body = body.push(
+                    column![
+                        text::text(
+                            "PC folders: allow this device to read, write and delete files, including subfolders."
+                        )
+                        .size(SIZE_CAPTION)
+                        .class(theme::Text::Custom(muted_text_style)),
+                        crate::widgets::list_row(
+                            "folder-open-symbolic",
+                            "Allow access to a folder…",
+                            Message::ChooseFolder(device.id.clone()),
+                        ),
+                        crate::widgets::list_row(
+                            "changes-prevent-symbolic",
+                            "Revoke all PC folder access",
+                            Message::PerformAction(device.id.clone(), ActionType::RevokeFolders),
+                        ),
+                    ]
+                    .spacing(2),
+                );
             }
         }
 
-        Some(
-            container(body)
-                .style(glass_card)
-                .padding([10, 12])
-                .width(Length::Fill)
-                .into(),
-        )
+        Some(popup_section(body))
     }
 
     fn render_status_banner<'a>(&'a self, draft: &'a DeviceDraft) -> Option<Element<'a, Message>> {
@@ -1970,45 +2137,35 @@ impl CosmicConnect {
         }
 
         let is_error = draft.status_error;
-        let is_working = status.starts_with("Working");
-        let icon_name = if is_working {
-            "process-working-symbolic"
-        } else if is_error {
-            "dialog-error-symbolic"
+        let message = text::text(status.as_str()).size(14.0);
+        let message = if is_error {
+            message.class(theme::Text::Custom(|theme: &cosmic::Theme| {
+                cosmic::iced::widget::text::Style {
+                    color: Some(destructive_color(theme)),
+                    ..Default::default()
+                }
+            }))
         } else {
-            "emblem-default-symbolic"
+            message
         };
 
         Some(
             container(
-                row![
-                    icon::from_name(icon_name).size(14),
-                    text::caption(status.as_str()).size(SIZE_CAPTION),
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center),
+                container(message)
+                    .style(|theme: &cosmic::Theme| iced_container::Style {
+                        background: Some(Background::Color(theme.cosmic().primary(false).base.into())),
+                        border: Border {
+                            radius: 14.0.into(),
+                            width: 1.0,
+                            color: line_color(theme),
+                        },
+                        ..Default::default()
+                    })
+                    .padding([12, 16])
+                    .width(Length::Fill)
+                    .align_x(Alignment::Center),
             )
-            .style(move |theme| {
-                let tone = if is_error {
-                    crate::widgets::destructive_color(theme)
-                } else {
-                    crate::widgets::accent_color(theme)
-                };
-                iced_container::Style {
-                    background: Some(Background::Color(frosted_bg(
-                        theme,
-                        CARD_LUM_DARKEN,
-                        OPACITY_CARD,
-                    ))),
-                    border: Border {
-                        radius: RADIUS_MD.into(),
-                        width: 1.0,
-                        color: Color::from_rgba(tone.r, tone.g, tone.b, 0.35),
-                    },
-                    ..Default::default()
-                }
-            })
-            .padding([8, 12])
+            .padding([0, 0, 12, 0])
             .width(Length::Fill)
             .into(),
         )
@@ -2097,7 +2254,7 @@ impl CosmicConnect {
         );
 
         container(metadata)
-            .style(glass_card)
+            .class(theme::Container::Primary)
             .padding([10, 12])
             .width(Length::Fill)
             .into()
@@ -2133,7 +2290,7 @@ impl CosmicConnect {
         if files.is_empty() {
             children.push(
                 container(text::caption("No files received yet.").size(SIZE_CAPTION))
-                    .style(glass_card)
+                    .class(theme::Container::Primary)
                     .padding([10, 12])
                     .width(Length::Fill)
                     .into(),
@@ -2172,7 +2329,7 @@ impl CosmicConnect {
                             ]
                             .spacing(4),
                         )
-                        .style(glass_card)
+                        .class(theme::Container::Primary)
                         .padding([8, 10])
                         .width(Length::Fill)
                         .into(),
@@ -2199,7 +2356,7 @@ impl CosmicConnect {
 
                     children.push(
                         container(file_row)
-                            .style(glass_card)
+                            .class(theme::Container::Primary)
                             .padding([8, 10])
                             .width(Length::Fill)
                             .into(),
@@ -2208,7 +2365,7 @@ impl CosmicConnect {
             }
         }
 
-        children.push(divider::horizontal::default().into());
+        children.push(hairline::<Message>());
         let discover_label = if self.is_discovering {
             "Discovering…"
         } else {
@@ -2235,22 +2392,17 @@ impl CosmicConnect {
         );
 
         let details_open = self.advanced_device.as_deref() == Some(device.id.as_str());
-        children.push(
-            container(crate::widgets::disclosure_row(
-                "Connection details",
-                details_open,
-                Message::ToggleAdvanced(device.id.clone()),
-            ))
-            .style(glass_card)
-            .width(Length::Fill)
-            .into(),
-        );
+        children.push(crate::widgets::disclosure_row(
+            "Connection details",
+            details_open,
+            Message::ToggleAdvanced(device.id.clone()),
+        ));
         if details_open {
             children.push(self.render_connection_details(device, draft));
         }
 
         if device.is_paired || device.pair_state == 3 {
-            children.push(divider::horizontal::default().into());
+            children.push(hairline::<Message>());
             if self.pending_unpair.as_deref() == Some(device.id.as_str()) {
                 children.push(self.render_unpair_confirmation(device));
             } else {
@@ -2277,7 +2429,7 @@ impl CosmicConnect {
                         .spacing(6)
                         .align_y(Alignment::Center),
                     )
-                    .style(glass_card)
+                    .class(theme::Container::Primary)
                     .padding([8, 10])
                     .width(Length::Fill)
                     .into(),
@@ -2285,7 +2437,7 @@ impl CosmicConnect {
             }
         }
 
-        column::with_children(children).spacing(8).into()
+        popup_section(column::with_children(children).spacing(8))
     }
 
     fn render_sub_header<'a>(
@@ -2299,9 +2451,9 @@ impl CosmicConnect {
                 "Back to Home",
                 Message::SetPopupView(PopupView::Home),
             ),
-            text::body(title).size(SIZE_HEADING),
+            text::text(title).size(18.0).font(font::semibold()),
         ]
-        .spacing(6)
+        .spacing(8)
         .align_y(Alignment::Center);
 
         header = header.push(container(row![]).width(Length::Fill));
@@ -2309,7 +2461,60 @@ impl CosmicConnect {
             header = header.push(action);
         }
 
-        header.into()
+        container(header)
+            .padding([16, 0])
+            .width(Length::Fill)
+            .into()
+    }
+
+    fn render_home_details<'a>(
+        &'a self,
+        device: &'a Device,
+        draft: &'a DeviceDraft,
+    ) -> Element<'a, Message> {
+        let is_open = self.advanced_device.as_deref() == Some(device.id.as_str());
+        let mut content = column![
+            hairline::<Message>(),
+            crate::widgets::disclosure_row(
+                "Device details",
+                is_open,
+                Message::ToggleAdvanced(device.id.clone()),
+            ),
+        ]
+        .spacing(0);
+
+        if is_open {
+            let mut parts = vec![device.name.clone()];
+            if let Some(battery) = &device.battery {
+                parts.push(format!("{}% battery", battery.charge));
+            }
+            if let Some(conn) = draft.connectivity.as_ref() {
+                parts.push(conn.network_type.clone());
+            }
+            let summary = parts.join(" · ");
+            // The mockup's expanded details body is a plain muted line. Keep
+            // the fuller Device details page reachable by clicking that line
+            // (with a tooltip), rather than adding a visible extra control.
+            let summary = text::text(summary)
+                .size(14.0)
+                .class(theme::Text::Custom(muted_text_style))
+                .wrapping(Wrapping::None)
+                .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
+                .width(Length::Fill);
+            let details_link = cosmic::widget::mouse_area(summary)
+                .on_press(Message::SetPopupView(PopupView::Device));
+            content = content.push(
+                container(tooltip(
+                    details_link,
+                    "More details",
+                    tooltip::Position::Top,
+                ))
+                .padding([0, 0, 16, 33])
+                .width(Length::Fill),
+            );
+        }
+
+        content.into()
     }
 
     fn render_home_view(&self) -> Element<'_, Message> {
@@ -2328,140 +2533,185 @@ impl CosmicConnect {
             } else {
                 row![].into()
             };
-            content.push(
-                container(
-                    column![
-                        icon::from_name(if is_backend_err {
-                            "computer-symbolic"
-                        } else {
-                            "dialog-warning-symbolic"
-                        })
-                        .size(32),
-                        text::body(if is_backend_err {
-                            "Backend unavailable"
-                        } else {
-                            "Error"
-                        })
-                        .size(SIZE_BODY),
-                        text::caption(err.as_str()).size(SIZE_CAPTION),
-                        retry,
-                    ]
-                    .spacing(8)
-                    .align_x(Alignment::Center),
-                )
-                .style(glass_card)
-                .padding(24)
-                .width(Length::Fill)
-                .into(),
-            );
-            return column::with_children(content).spacing(10).into();
+            content.push(popup_section(
+                column![
+                    container(icon::from_name(if is_backend_err {
+                        "computer-symbolic"
+                    } else {
+                        "dialog-warning-symbolic"
+                    })
+                    .size(28))
+                    .style(|theme| tone_chip_style(theme, HeroTone::Warning))
+                    .padding([10, 10]),
+                    text::text(if is_backend_err {
+                        "Backend unavailable"
+                    } else {
+                        "Error"
+                    })
+                    .size(15.0)
+                    .font(font::semibold()),
+                    text::text(err.as_str())
+                        .size(SIZE_CAPTION)
+                        .class(theme::Text::Custom(muted_text_style)),
+                    retry,
+                ]
+                .spacing(10)
+                .align_x(Alignment::Center)
+                .width(Length::Fill),
+            ));
+            return column::with_children(content).spacing(0).into();
         }
 
         if self.backend.is_none() {
             content.push(self.render_empty_header());
-            content.push(
-                container(
-                    column![
-                        icon::from_name("process-working-symbolic").size(40),
-                        text::body("Connecting to KDE Connect…").size(SIZE_BODY),
-                        text::caption("Waiting for the session bus and daemon.").size(SIZE_CAPTION),
-                    ]
-                    .spacing(10)
-                    .align_x(Alignment::Center),
-                )
-                .style(glass_card)
-                .padding(32)
-                .width(Length::Fill)
-                .into(),
-            );
-            return column::with_children(content).spacing(10).into();
+            content.push(popup_section(empty_state(
+                "process-working-symbolic",
+                "Connecting to KDE Connect…",
+                "Waiting for the session bus and daemon.",
+            )));
+            return column::with_children(content).spacing(0).into();
         }
 
         if self.devices.is_empty() {
             content.push(self.render_empty_header());
             let is_discovering = self.is_discovering || self.auto_discovering;
-            content.push(
-                container(
-                    column![
-                        icon::from_name("network-wireless-symbolic").size(48),
-                        text::body("No devices found"),
-                        text::caption(
-                            "Make sure KDE Connect is installed\nand a device is on the same network."
-                        )
-                        .size(SIZE_CAPTION),
-                        crate::widgets::pill_button(
-                            "view-refresh-symbolic",
-                            "Find Devices",
-                            Message::DiscoverDevices,
-                            is_discovering,
-                        ),
-                    ]
-                    .spacing(12)
-                    .align_x(Alignment::Center),
-                )
-                .style(glass_card)
-                .padding(32)
-                .width(Length::Fill)
-                .into(),
-            );
-            return column::with_children(content).spacing(10).into();
+            content.push(popup_section(
+                column![
+                    container(icon::from_name("network-wireless-symbolic").size(28))
+                        .style(|theme| tone_chip_style(theme, HeroTone::Accent))
+                        .padding([10, 10]),
+                    text::text("No devices found")
+                        .size(15.0)
+                        .font(font::semibold()),
+                    text::text(
+                        "Make sure KDE Connect is installed and a device is on the same network."
+                    )
+                    .size(SIZE_CAPTION)
+                    .align_x(Alignment::Center)
+                    .class(theme::Text::Custom(muted_text_style)),
+                    crate::widgets::pill_button(
+                        "view-refresh-symbolic",
+                        "Find Devices",
+                        Message::DiscoverDevices,
+                        is_discovering,
+                    ),
+                ]
+                .spacing(12)
+                .align_x(Alignment::Center)
+                .width(Length::Fill),
+            ));
+            return column::with_children(content).spacing(0).into();
         }
 
         let Some(device) = self.selected_device() else {
             content.push(self.render_empty_header());
-            content.push(empty_state(
-                "phone-symbolic",
-                "No device selected",
-                "Choose a paired device to continue.",
+            content.push(popup_section(
+                column![
+                    empty_state(
+                        "phone-symbolic",
+                        "No device selected",
+                        "Choose a paired device to continue.",
+                    ),
+                    container(self.render_device_rows())
+                        .padding([0, 0, 8, 0])
+                        .width(Length::Fill),
+                ]
+                .spacing(4),
             ));
-            content.push(self.render_device_rows());
-            return column::with_children(content).spacing(10).into();
+            return column::with_children(content).spacing(0).into();
         };
         let Some(draft) = self.drafts.get(&device.id) else {
             content.push(self.render_empty_header());
-            content.push(empty_state(
+            content.push(popup_section(empty_state(
                 "phone-symbolic",
                 "Device loading",
                 "Waiting for device details.",
-            ));
-            return column::with_children(content).spacing(10).into();
+            )));
+            return column::with_children(content).spacing(0).into();
         };
 
         content.push(self.render_home_header(device));
         if let Some(first) = draft.dropped.first() {
-            let label = if draft.dropped.len() == 1 { truncate_text(&first.name, 36) }
-                else { format!("{} files", draft.dropped.len()) };
-            content.push(column![
-                text::caption(format!("Send {label} to {}?", device.name)),
-                row![
-                    crate::widgets::text_button("Cancel", Message::ConfirmFiles(device.id.clone(), false)),
-                    crate::widgets::text_button("Send", Message::ConfirmFiles(device.id.clone(), true)),
-                ].spacing(12),
-            ].spacing(6).into());
+            let label = if draft.dropped.len() == 1 {
+                truncate_text(&first.name, 36)
+            } else {
+                format!("{} files", draft.dropped.len())
+            };
+            content.push(
+                column![
+                    hairline::<Message>(),
+                    container(
+                        column![
+                            text::text(format!("Send {label} to {}?", device.name))
+                                .size(13.0),
+                            row![
+                                crate::widgets::text_button(
+                                    "Cancel",
+                                    Message::ConfirmFiles(device.id.clone(), false)
+                                ),
+                                crate::widgets::text_button(
+                                    "Send",
+                                    Message::ConfirmFiles(device.id.clone(), true)
+                                ),
+                            ]
+                            .spacing(12)
+                            .align_y(Alignment::Center),
+                        ]
+                        .spacing(6),
+                    )
+                    .padding([12, 0])
+                    .width(Length::Fill),
+                ]
+                .spacing(0)
+                .into(),
+            );
         }
-        if let Some(job) = draft.uploads.iter().find(|u| matches!(u.state, UploadState::Sending(_))) {
-            content.push(text::caption(format!("Sending {} · {}", truncate_text(&job.source.name, 25), job.label())).into());
+        if let Some(job) = draft
+            .uploads
+            .iter()
+            .find(|u| matches!(u.state, UploadState::Sending(_)))
+        {
+            content.push(
+                column![
+                    hairline::<Message>(),
+                    container(
+                        text::text(format!(
+                            "Sending {} · {}",
+                            truncate_text(&job.source.name, 25),
+                            job.label()
+                        ))
+                        .size(SIZE_CAPTION)
+                        .class(theme::Text::Custom(muted_text_style)),
+                    )
+                    .padding([12, 0])
+                    .width(Length::Fill),
+                ]
+                .spacing(0)
+                .into(),
+            );
         }
         if let Some(list) = self.render_device_list() {
             content.push(list);
         }
         content.push(self.render_contextual_hero(device, draft));
         content.push(self.render_action_grid(device));
-        content.push(self.render_home_notifications_row(draft));
+        content.push(
+            column![
+                hairline::<Message>(),
+                self.render_home_notifications_row(draft),
+            ]
+            .spacing(0)
+            .into(),
+        );
         if let Some(composer) = self.render_composer(device, draft) {
             content.push(composer);
         }
-        content.push(crate::widgets::nav_row(
-            "preferences-system-symbolic",
-            "Device details".to_string(),
-            String::new(),
-            Message::SetPopupView(PopupView::Device),
-        ));
+        content.push(self.render_home_details(device, draft));
         if let Some(status) = self.render_status_banner(draft) {
             content.push(status);
         }
 
-        column::with_children(content).spacing(10).into()
+        column::with_children(content).spacing(0).into()
     }
 
     fn render_alerts_view(&self) -> Element<'_, Message> {
@@ -2481,12 +2731,21 @@ impl CosmicConnect {
 
         let mut content: Vec<Element<Message>> = Vec::new();
         content.push(self.render_sub_header("Notifications", clear));
-        content.push(self.render_alerts_list(device, draft));
+        content.push(
+            column![
+                hairline::<Message>(),
+                container(self.render_alerts_list(device, draft))
+                    .padding([12, 0, 16, 0])
+                    .width(Length::Fill),
+            ]
+            .spacing(0)
+            .into(),
+        );
         if let Some(status) = self.render_status_banner(draft) {
             content.push(status);
         }
 
-        column::with_children(content).spacing(10).into()
+        column::with_children(content).spacing(0).into()
     }
 
     fn render_device_view(&self) -> Element<'_, Message> {
@@ -2504,14 +2763,18 @@ impl CosmicConnect {
         if let Some(section) = self.render_other_devices_section() {
             content.push(section);
         }
-        content.push(divider::horizontal::default().into());
-        content.push(self.render_sub_header("Panel", None));
-        content.push(self.render_panel_settings());
+        content.push(popup_section(
+            column![
+                text::text("Panel").size(15.0).font(font::semibold()),
+                self.render_panel_settings(),
+            ]
+            .spacing(8),
+        ));
         if let Some(status) = self.render_status_banner(draft) {
             content.push(status);
         }
 
-        column::with_children(content).spacing(10).into()
+        column::with_children(content).spacing(0).into()
     }
 
     fn selected_device_name(&self, device_id: &str) -> String {
@@ -3556,7 +3819,6 @@ impl CosmicConnect {
         surface::surface_task(surface::action::app_layer_shell(
             |_app: &CosmicConnect| surface::action::LiveSettings {
                 padding: Some(IcedMargin::default()),
-                blur: Some(false),
                 ..Default::default()
             },
             move |_app: &mut CosmicConnect| island_settings(id, initial_zone),
@@ -3639,6 +3901,12 @@ impl CosmicConnect {
         self.island.is_some() && !self.island_expanded && self.island_media_playing()
     }
 
+    fn island_frosted(&self) -> bool {
+        self.island_zone != IslandZone::Hidden
+            && self.feed_activity.is_some()
+            && theme::active().transparent
+    }
+
     fn render_island(&self) -> Element<'_, Action<Message>> {
         if self.island_zone == IslandZone::Hidden {
             return container(row![])
@@ -3654,11 +3922,11 @@ impl CosmicConnect {
                 .into();
         };
 
-        let accent = Color::from_rgb(activity.accent[0], activity.accent[1], activity.accent[2]);
+        let accent = accent_color(&theme::active());
         let actions = activity
             .actions
             .iter()
-            .map(|action| island_feed_action(action, accent))
+            .map(island_feed_action)
             .collect::<Vec<_>>();
 
         let card = IslandCard {
@@ -3689,9 +3957,7 @@ impl CosmicConnect {
         let now = Instant::now();
         let morph = self.island_morph_at(now);
         let show_expanded = morph >= 0.5;
-        let width = lerp(ISLAND_PEEK_WIDTH, ISLAND_EXPANDED_WIDTH, morph);
-        let height = lerp(ISLAND_PEEK_HEIGHT, ISLAND_EXPANDED_HEIGHT, morph);
-        let radius = lerp(ISLAND_PEEK_RADIUS, ISLAND_EXPANDED_RADIUS, morph);
+        let (bounds, radius) = island_geometry(morph);
 
         let content: Element<'_, Action<Message>> = if show_expanded {
             self.render_island_expanded(card)
@@ -3700,15 +3966,15 @@ impl CosmicConnect {
         };
 
         let capsule = container(content)
-            .width(Length::Fixed(width))
-            .height(Length::Fixed(height))
+            .width(Length::Fixed(bounds.width))
+            .height(Length::Fixed(bounds.height))
             .padding(if show_expanded {
                 [13.0, 16.0]
             } else {
                 [6.0, 11.0]
             })
             .clip(true)
-            .style(island_capsule_style(accent, radius));
+            .style(island_capsule_style(radius));
 
         let capsule = cosmic::widget::mouse_area(capsule)
             .on_enter(Action::App(Message::IslandHoverEnter))
@@ -3746,12 +4012,11 @@ impl CosmicConnect {
         let labels = column![
             text::text(truncate_text(title.trim(), 26))
                 .size(13.0)
-                .line_height(LineHeight::Absolute(15.0.into()))
-                .class(theme::Text::Color(Color::from_rgb(0.96, 0.97, 0.99))),
+                .line_height(LineHeight::Absolute(15.0.into())),
             text::text(truncate_text(subtitle.trim(), 30))
                 .size(11.0)
                 .line_height(LineHeight::Absolute(13.0.into()))
-                .class(theme::Text::Color(Color::from_rgb(0.70, 0.74, 0.82))),
+                .class(theme::Text::Custom(muted_text_style)),
         ]
         .spacing(0);
 
@@ -3770,17 +4035,7 @@ impl CosmicConnect {
                         .class(theme::Text::Color(accent)),
                 )
                 .padding([3, 7])
-                .style(move |_theme: &cosmic::Theme| iced_container::Style {
-                    background: Some(Background::Color(Color::from_rgba(
-                        accent.r, accent.g, accent.b, 0.14,
-                    ))),
-                    border: Border {
-                        radius: 9.0.into(),
-                        width: 1.0,
-                        color: Color::from_rgba(accent.r, accent.g, accent.b, 0.30),
-                    },
-                    ..Default::default()
-                })
+                .class(theme::Container::Primary)
                 .into()
             }),
         };
@@ -3830,14 +4085,13 @@ impl CosmicConnect {
                 .size(14.5)
                 .line_height(LineHeight::Absolute(17.0.into()))
                 .wrapping(Wrapping::None)
-                .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
-                .class(theme::Text::Color(Color::from_rgb(0.97, 0.98, 1.0))),
+                .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1))),
             text::text(truncate_text(subtitle.trim(), 52))
                 .size(11.5)
                 .line_height(LineHeight::Absolute(14.0.into()))
                 .wrapping(Wrapping::None)
                 .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
-                .class(theme::Text::Color(Color::from_rgb(0.70, 0.74, 0.82))),
+                .class(theme::Text::Custom(muted_text_style)),
         ]
         .spacing(1);
 
@@ -3855,22 +4109,12 @@ impl CosmicConnect {
                 .class(theme::Text::Color(accent)),
         )
         .padding([3, 7])
-        .style(move |_theme: &cosmic::Theme| iced_container::Style {
-            background: Some(Background::Color(Color::from_rgba(
-                accent.r, accent.g, accent.b, 0.14,
-            ))),
-            border: Border {
-                radius: 9.0.into(),
-                width: 1.0,
-                color: Color::from_rgba(accent.r, accent.g, accent.b, 0.30),
-            },
-            ..Default::default()
-        });
+        .class(theme::Container::Primary);
 
         let collapse: Element<'_, Action<Message>> = if lock_expanded {
             container(row![]).width(Length::Fixed(0.0)).into()
         } else {
-            island_icon_button("go-up-symbolic", Message::IslandCollapse, accent, false)
+            island_icon_button("go-up-symbolic", Message::IslandCollapse, false)
         };
 
         let header = row![art, heading, badge, collapse,]
@@ -3886,7 +4130,7 @@ impl CosmicConnect {
                     .line_height(LineHeight::Absolute(14.0.into()))
                     .wrapping(Wrapping::None)
                     .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
-                    .class(theme::Text::Color(Color::from_rgb(0.78, 0.81, 0.88))),
+                    .class(theme::Text::Custom(muted_text_style)),
             );
         }
 
@@ -3916,12 +4160,12 @@ impl CosmicConnect {
                         text::text(format_ms(current))
                             .size(9.5)
                             .line_height(LineHeight::Absolute(12.0.into()))
-                            .class(theme::Text::Color(Color::from_rgb(0.66, 0.70, 0.78))),
+                            .class(theme::Text::Custom(muted_text_style)),
                         seek,
                         text::text(format_ms(length))
                             .size(9.5)
                             .line_height(LineHeight::Absolute(12.0.into()))
-                            .class(theme::Text::Color(Color::from_rgb(0.66, 0.70, 0.78))),
+                            .class(theme::Text::Custom(muted_text_style)),
                     ]
                     .spacing(8)
                     .align_y(Alignment::Center),
@@ -3937,7 +4181,7 @@ impl CosmicConnect {
                         text::text(progress_text)
                             .size(9.5)
                             .line_height(LineHeight::Absolute(12.0.into()))
-                            .class(theme::Text::Color(Color::from_rgb(0.66, 0.70, 0.78))),
+                            .class(theme::Text::Custom(muted_text_style)),
                     );
                 }
                 body = body.push(progress_row);
@@ -3958,7 +4202,6 @@ impl CosmicConnect {
             action_row = action_row.push(island_icon_button(
                 "window-close-symbolic",
                 Message::IslandDismiss,
-                accent,
                 false,
             ));
             body = body.push(container(row![]).height(Length::Fill));
@@ -3988,7 +4231,10 @@ impl cosmic::Application for CosmicConnect {
         &mut self.core
     }
 
-    fn init(core: Core, _flags: Self::Flags) -> (Self, Task<Action<Self::Message>>) {
+    fn init(mut core: Core, _flags: Self::Flags) -> (Self, Task<Action<Self::Message>>) {
+        // The island occupies only part of its layer surface. Keep native popup
+        // blur, but supply the island's rounded region instead of the full canvas.
+        core.set_auto_blur(core.auto_blur() & !cosmic::core::Auto::System);
         let helper_mode = std::env::var_os("COSMIC_CONNECT_HELPER").is_some();
         let panel_hosted = !helper_mode && std::env::var_os("COSMIC_PANEL_NAME").is_some();
         let initial_device = std::env::var("COSMIC_CONNECT_DEVICE_ID").ok();
@@ -4054,13 +4300,13 @@ impl cosmic::Application for CosmicConnect {
                             let mut popup_settings = app.core.applet.get_popup_settings(
                                 parent_id,
                                 new_id,
-                                Some((360, 700)),
+                                Some((384, 700)),
                                 None,
                                 None,
                             );
                             popup_settings.positioner.size_limits = Limits::NONE
                                 .min_width(360.0)
-                                .max_width(360.0)
+                                .max_width(384.0)
                                 .min_height(200.0)
                                 .max_height(750.0);
                             popup_settings
@@ -5474,7 +5720,18 @@ impl cosmic::Application for CosmicConnect {
                 })
                 .map(cosmic::Action::App);
             }
-            Message::IslandFrame => {}
+            Message::IslandFrame => {
+                if let Some(id) = self.island {
+                    let region = self
+                        .island_frosted()
+                        .then(|| island_blur_region(self.island_morph_at(Instant::now())));
+                    return cosmic::iced::runtime::task::effect(
+                        cosmic::iced::runtime::Action::PlatformSpecific(PlatformAction::Wayland(
+                            WaylandAction::BlurSurface(id, region),
+                        )),
+                    );
+                }
+            }
             Message::IslandEqTick => {
                 self.island_eq_phase = (self.island_eq_phase + 0.16) % 1.0;
             }
@@ -5752,14 +6009,12 @@ impl cosmic::Application for CosmicConnect {
             content = content.push(text::caption(format!("({unread})")).size(SIZE_CAPTION));
         }
 
-        let coated = container(content)
-            .padding([5, 8, 0, 8])
-            .style(glass_coating_style);
+        let content = container(content).padding([5, 8, 0, 8]);
 
         let btn = self
             .core
             .applet
-            .button_from_element(coated, true)
+            .button_from_element(content, true)
             .width(Length::Shrink)
             .on_press_down(Message::TogglePopup);
 
@@ -5773,89 +6028,31 @@ impl cosmic::Application for CosmicConnect {
             PopupView::Device => self.render_device_view(),
         };
 
-        let edge_highlight = container(row![])
-            .style(|theme: &cosmic::Theme| {
-                let on: Color = theme.cosmic().background(theme.transparent).on.into();
-                iced_container::Style {
-                    background: Some(Background::Gradient(Gradient::Linear(
-                        gradient::Linear::new(std::f32::consts::PI)
-                            .add_stop(0.0, Color::from_rgba(on.r, on.g, on.b, 0.08))
-                            .add_stop(1.0, Color::from_rgba(on.r, on.g, on.b, 0.0)),
-                    ))),
-                    ..Default::default()
-                }
-            })
-            .height(2.0)
-            .width(Length::Fill);
-
         let scroll_id = match self.popup_view {
             PopupView::Home => "cosmic-connect-scroll-home",
             PopupView::Alerts => "cosmic-connect-scroll-alerts",
             PopupView::Device => "cosmic-connect-scroll-device",
         };
         let panel = scrollable(
-            column![
-                edge_highlight,
-                container(body).padding([16, 16]).width(Length::Fill),
-            ]
-            .spacing(0),
+            container(body)
+                .padding([0, 20])
+                .width(Length::Fill),
         )
         .id(scroll_id)
         .height(Length::Shrink)
         .width(Length::Fill);
 
-        autosize(
-            container(panel)
-                .style(|theme: &cosmic::Theme| {
-                    let c = theme.cosmic();
-                    let base: Color = c.background(theme.transparent).base.into();
-                    let on: Color = c.background(theme.transparent).on.into();
-                    let (a0, a1, a2) = if self.core.frosted(c) {
-                        (0.35, 0.45, 0.55)
-                    } else {
-                        (0.72, 0.85, 0.92)
-                    };
-                    let bg = Background::Gradient(Gradient::Linear(
-                        gradient::Linear::new(std::f32::consts::PI)
-                            .add_stop(0.0, Color::from_rgba(base.r, base.g, base.b, a0))
-                            .add_stop(
-                                0.5,
-                                Color::from_rgba(base.r * 0.96, base.g * 0.96, base.b * 0.96, a1),
-                            )
-                            .add_stop(
-                                1.0,
-                                Color::from_rgba(base.r * 0.92, base.g * 0.92, base.b * 0.92, a2),
-                            ),
-                    ));
-                    iced_container::Style {
-                        background: Some(bg),
-                        border: Border {
-                            radius: RADIUS_CARD.into(),
-                            width: 1.0,
-                            color: Color::from_rgba(on.r, on.g, on.b, BORDER_GLASS_ALPHA),
-                        },
-                        shadow: Shadow {
-                            color: Color::from_rgba(0.0, 0.0, 0.0, 0.40),
-                            offset: Vector::new(0.0, 16.0),
-                            blur_radius: 40.0,
-                        },
-                        text_color: Some(on),
-                        icon_color: Some(on),
-                        ..Default::default()
-                    }
-                })
-                .height(Length::Shrink)
-                .width(Length::Fill),
-            POPUP_AUTOSIZE_ID.clone(),
-        )
-        .limits(
-            Limits::NONE
-                .min_height(1.)
-                .min_width(360.0)
-                .max_width(360.0)
-                .max_height(750.0),
-        )
-        .into()
+        self.core
+            .applet
+            .popup_container(panel)
+            .limits(
+                Limits::NONE
+                    .min_height(1.)
+                    .min_width(360.0)
+                    .max_width(384.0)
+                    .max_height(750.0),
+            )
+            .into()
     }
 
     fn style(&self) -> Option<cosmic::iced::theme::Style> {
@@ -5922,7 +6119,7 @@ impl cosmic::Application for CosmicConnect {
                 .push(time::every(ISLAND_RECONCILE_INTERVAL).map(|_| Message::IslandReconcile));
         }
 
-        if self.island.is_some() {
+        if let Some(id) = self.island {
             subscriptions.push(cosmic::iced::event::listen_with(
                 |event, _status, window| {
                     matches!(
@@ -5932,10 +6129,18 @@ impl cosmic::Application for CosmicConnect {
                     .then_some(Message::IslandCursorLeft(window))
                 },
             ));
-        }
-
-        if self.island_morph_animating(Instant::now()) {
-            subscriptions.push(cosmic::iced::window::frames().map(|_| Message::IslandFrame));
+            let animating = self.island_morph_animating(Instant::now());
+            // Sync on creation, live theme changes and the final animation frame.
+            subscriptions.push(Subscription::run_with(
+                (id, self.island_frosted(), self.island_expanded, animating),
+                |_| {
+                    futures_util::stream::once(async { Message::IslandFrame })
+                        .chain(futures_util::stream::pending())
+                },
+            ));
+            if animating {
+                subscriptions.push(cosmic::iced::window::frames().map(|_| Message::IslandFrame));
+            }
         }
 
         if self.island_eq_active() {
@@ -5946,58 +6151,33 @@ impl cosmic::Application for CosmicConnect {
     }
 }
 
-fn glass_coating_style(theme: &cosmic::Theme) -> iced_container::Style {
-    iced_container::Style {
-        background: Some(Background::Color(frosted_bg(
-            theme,
-            CARD_LUM_DARKEN,
-            OPACITY_COATING,
-        ))),
-        border: Border {
-            radius: RADIUS_CARD.into(),
-            width: 1.0,
-            color: on_overlay(theme, PRESSED_ALPHA),
-        },
-        shadow: Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, SHADOW_PANEL_ALPHA),
-            offset: Vector::new(0.0, 4.0),
-            blur_radius: 12.0,
-        },
-        ..Default::default()
-    }
+fn island_geometry(morph: f32) -> (Rectangle, f32) {
+    let width = lerp(ISLAND_PEEK_WIDTH, ISLAND_EXPANDED_WIDTH, morph);
+    let bounds = Rectangle {
+        x: (ISLAND_CANVAS_WIDTH as f32 - width) / 2.0,
+        y: ISLAND_TOP_OFFSET,
+        width,
+        height: lerp(ISLAND_PEEK_HEIGHT, ISLAND_EXPANDED_HEIGHT, morph),
+    };
+    (bounds, lerp(ISLAND_PEEK_RADIUS, ISLAND_EXPANDED_RADIUS, morph))
 }
 
-fn glass_card(theme: &cosmic::Theme) -> iced_container::Style {
-    iced_container::Style {
-        background: Some(Background::Color(frosted_bg(
-            theme,
-            CARD_LUM_DARKEN,
-            OPACITY_CARD,
-        ))),
-        border: Border {
-            radius: RADIUS_CARD.into(),
-            width: 1.0,
-            color: on_overlay(theme, BORDER_GLASS_ALPHA),
-        },
-        ..Default::default()
-    }
+fn island_blur_region(morph: f32) -> Vec<Rectangle> {
+    let (bounds, radius) = island_geometry(morph);
+    let radius = radius.round() as u32;
+    surface::corner_radius::rounded_rect_strips(bounds, CornerRadius {
+        top_left: radius,
+        top_right: radius,
+        bottom_left: radius,
+        bottom_right: radius,
+    })
 }
 
 fn island_input_region(zone: IslandZone) -> Option<Vec<Rectangle>> {
     let region = match zone {
         IslandZone::Hidden => Vec::new(),
-        IslandZone::Peek => vec![Rectangle {
-            x: (ISLAND_CANVAS_WIDTH as f32 - ISLAND_PEEK_WIDTH) / 2.0,
-            y: ISLAND_TOP_OFFSET,
-            width: ISLAND_PEEK_WIDTH,
-            height: ISLAND_PEEK_HEIGHT,
-        }],
-        IslandZone::Expanded => vec![Rectangle {
-            x: (ISLAND_CANVAS_WIDTH as f32 - ISLAND_EXPANDED_WIDTH) / 2.0,
-            y: ISLAND_TOP_OFFSET,
-            width: ISLAND_EXPANDED_WIDTH,
-            height: ISLAND_EXPANDED_HEIGHT,
-        }],
+        IslandZone::Peek => vec![island_geometry(0.0).0],
+        IslandZone::Expanded => vec![island_geometry(1.0).0],
     };
 
     Some(region)
@@ -6037,21 +6217,21 @@ fn island_set_zone(id: Id, zone: IslandZone) -> Task<Action<Message>> {
     ))
 }
 
-fn island_feed_action<'a>(action: &'a FeedAction, accent: Color) -> Element<'a, Action<Message>> {
+fn island_feed_action<'a>(action: &'a FeedAction) -> Element<'a, Action<Message>> {
     let message = Message::IslandFeedAction(action.action.clone());
     let primary = matches!(
         &action.action,
         FeedActionKind::Media(kind) if kind == "PlayPause"
     );
     if action.as_text {
-        island_text_button(&action.label, message, accent)
+        island_text_button(&action.label, message)
     } else {
         let icon_name = if action.icon.trim().is_empty() {
             "media-playback-start-symbolic"
         } else {
             action.icon.as_str()
         };
-        island_icon_button(icon_name, message, accent, primary)
+        island_icon_button(icon_name, message, primary)
     }
 }
 
@@ -6144,14 +6324,6 @@ fn island_morph_animation(target: f32, duration: Duration) -> Animation<f32> {
         .easing(Easing::EaseOutBack)
 }
 
-fn mix_color(from: Color, to: Color, t: f32) -> Color {
-    Color::from_rgb(
-        from.r + (to.r - from.r) * t,
-        from.g + (to.g - from.g) * t,
-        from.b + (to.b - from.b) * t,
-    )
-}
-
 fn island_icon_chip<'a>(
     icon_name: &'a str,
     accent: Color,
@@ -6162,48 +6334,22 @@ fn island_icon_chip<'a>(
         .height(Length::Fixed(size))
         .align_x(Alignment::Center)
         .align_y(Alignment::Center)
-        .style(move |_theme: &cosmic::Theme| iced_container::Style {
-            background: Some(Background::Color(Color::from_rgba(
-                accent.r, accent.g, accent.b, 0.16,
-            ))),
-            border: Border {
-                radius: (size * 0.28).into(),
-                width: 1.0,
-                color: Color::from_rgba(accent.r, accent.g, accent.b, 0.28),
-            },
+        .style(move |theme: &cosmic::Theme| iced_container::Style {
             icon_color: Some(accent),
-            ..Default::default()
+            ..theme::Container::primary(theme.cosmic(), theme.transparent)
         })
         .into()
 }
 
-fn island_capsule_style(
-    accent: Color,
-    radius: f32,
-) -> impl Fn(&cosmic::Theme) -> iced_container::Style {
-    move |_theme: &cosmic::Theme| {
-        let top = mix_color(Color::from_rgb(0.105, 0.115, 0.145), accent, 0.10);
-        let bottom = mix_color(Color::from_rgb(0.035, 0.040, 0.055), accent, 0.05);
-        iced_container::Style {
-            background: Some(Background::Gradient(Gradient::Linear(
-                gradient::Linear::new(std::f32::consts::PI)
-                    .add_stop(0.0, Color::from_rgba(top.r, top.g, top.b, 0.97))
-                    .add_stop(1.0, Color::from_rgba(bottom.r, bottom.g, bottom.b, 0.985)),
-            ))),
-            border: Border {
-                radius: radius.into(),
-                width: 1.0,
-                color: Color::from_rgba(accent.r, accent.g, accent.b, 0.30),
-            },
-            shadow: Shadow {
-                color: Color::from_rgba(0.0, 0.0, 0.0, 0.55),
-                offset: Vector::new(0.0, 12.0),
-                blur_radius: 32.0,
-            },
-            text_color: Some(Color::from_rgb(0.96, 0.97, 0.99)),
-            icon_color: Some(Color::from_rgb(0.96, 0.97, 0.99)),
-            ..Default::default()
-        }
+fn island_capsule_style(radius: f32) -> impl Fn(&cosmic::Theme) -> iced_container::Style {
+    move |theme| {
+        let mut style = theme::Container::background(theme.cosmic(), theme.transparent);
+        style.border = Border {
+            radius: radius.into(),
+            width: 1.0,
+            color: line_color(theme),
+        };
+        style
     }
 }
 
@@ -6217,11 +6363,6 @@ fn island_device_chip<'a>(name: String, accent: Color) -> Element<'a, Action<Mes
                 radius: 3.0.into(),
                 ..Default::default()
             },
-            shadow: Shadow {
-                color: Color::from_rgba(accent.r, accent.g, accent.b, 0.55),
-                offset: Vector::new(0.0, 0.0),
-                blur_radius: 8.0,
-            },
             ..Default::default()
         });
 
@@ -6230,7 +6371,7 @@ fn island_device_chip<'a>(name: String, accent: Color) -> Element<'a, Action<Mes
         text::text(name)
             .size(10.5)
             .line_height(LineHeight::Absolute(12.0.into()))
-            .class(theme::Text::Color(Color::from_rgb(0.553, 0.596, 0.667))),
+            .class(theme::Text::Custom(muted_text_style)),
     ]
     .spacing(6)
     .align_y(Alignment::Center)
@@ -6240,123 +6381,21 @@ fn island_device_chip<'a>(name: String, accent: Color) -> Element<'a, Action<Mes
 fn island_icon_button<'a>(
     icon_name: &'a str,
     message: Message,
-    accent: Color,
     primary: bool,
 ) -> Element<'a, Action<Message>> {
-    let primary_icon = Color::from_rgb(0.06, 0.07, 0.10);
     button::custom(icon::from_name(icon_name).size(15))
         .on_press(Action::App(message))
         .padding(6)
-        .class(theme::Button::Custom {
-            active: Box::new(move |focused, _theme| button::Style {
-                background: Some(Background::Color(if primary {
-                    Color::from_rgba(
-                        accent.r,
-                        accent.g,
-                        accent.b,
-                        if focused { 0.95 } else { 0.85 },
-                    )
-                } else {
-                    Color::from_rgba(1.0, 1.0, 1.0, if focused { 0.16 } else { 0.08 })
-                })),
-                border_radius: 14.0.into(),
-                border_width: if focused { 1.0 } else { 0.0 },
-                border_color: if focused { accent } else { Color::TRANSPARENT },
-                icon_color: Some(if primary {
-                    primary_icon
-                } else if focused {
-                    accent
-                } else {
-                    Color::from_rgb(0.92, 0.93, 0.96)
-                }),
-                ..button::Style::new()
-            }),
-            hovered: Box::new(move |_focused, _theme| button::Style {
-                background: Some(Background::Color(if primary {
-                    Color::from_rgba(accent.r, accent.g, accent.b, 0.95)
-                } else {
-                    Color::from_rgba(1.0, 1.0, 1.0, 0.16)
-                })),
-                border_radius: 14.0.into(),
-                border_width: 1.0,
-                border_color: if primary {
-                    accent
-                } else {
-                    Color::from_rgba(accent.r, accent.g, accent.b, 0.35)
-                },
-                icon_color: Some(if primary { primary_icon } else { accent }),
-                ..button::Style::new()
-            }),
-            pressed: Box::new(move |_focused, _theme| button::Style {
-                background: Some(Background::Color(if primary {
-                    Color::from_rgba(accent.r, accent.g, accent.b, 1.0)
-                } else {
-                    Color::from_rgba(1.0, 1.0, 1.0, 0.20)
-                })),
-                border_radius: 14.0.into(),
-                icon_color: Some(if primary { primary_icon } else { accent }),
-                ..button::Style::new()
-            }),
-            disabled: Box::new(|_theme| button::Style {
-                background: Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.04))),
-                border_radius: 14.0.into(),
-                icon_color: Some(Color::from_rgba(1.0, 1.0, 1.0, 0.30)),
-                ..button::Style::new()
-            }),
-        })
+        .class(if primary { theme::Button::Suggested } else { theme::Button::Icon })
         .into()
 }
 
-fn island_text_button<'a>(
-    label: &'a str,
-    message: Message,
-    accent: Color,
-) -> Element<'a, Action<Message>> {
-    button::custom(
-        text::text(label)
-            .size(11.0)
-            .line_height(LineHeight::Absolute(13.0.into()))
-            .class(theme::Text::Color(accent)),
-    )
-    .on_press(Action::App(message))
-    .padding([5, 10])
-    .class(theme::Button::Custom {
-        active: Box::new(move |focused, _theme| button::Style {
-            background: Some(Background::Color(Color::from_rgba(
-                accent.r,
-                accent.g,
-                accent.b,
-                if focused { 0.22 } else { 0.14 },
-            ))),
-            border_radius: 12.0.into(),
-            border_width: 1.0,
-            border_color: Color::from_rgba(accent.r, accent.g, accent.b, 0.38),
-            text_color: Some(accent),
-            ..button::Style::new()
-        }),
-        hovered: Box::new(move |_focused, _theme| button::Style {
-            background: Some(Background::Color(Color::from_rgba(
-                accent.r, accent.g, accent.b, 0.22,
-            ))),
-            border_radius: 12.0.into(),
-            border_width: 1.0,
-            border_color: Color::from_rgba(accent.r, accent.g, accent.b, 0.55),
-            text_color: Some(accent),
-            ..button::Style::new()
-        }),
-        pressed: Box::new(move |_focused, _theme| button::Style {
-            background: Some(Background::Color(Color::from_rgba(
-                accent.r, accent.g, accent.b, 0.30,
-            ))),
-            border_radius: 12.0.into(),
-            border_width: 1.0,
-            border_color: Color::from_rgba(accent.r, accent.g, accent.b, 0.55),
-            text_color: Some(accent),
-            ..button::Style::new()
-        }),
-        disabled: Box::new(|_theme| button::Style::new()),
-    })
-    .into()
+fn island_text_button<'a>(label: &'a str, message: Message) -> Element<'a, Action<Message>> {
+    button::custom(text::text(label).size(11.0).line_height(LineHeight::Absolute(13.0.into())))
+        .on_press(Action::App(message))
+        .padding([5, 10])
+        .class(theme::Button::Standard)
+        .into()
 }
 
 struct ShareSignalState {
@@ -6645,6 +6684,49 @@ mod tests {
     use crate::model::{ActionType, Notification};
     use cosmic::Application;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn island_blur_stays_inside_the_animated_capsule_bounds() {
+        for step in 0..=20 {
+            let morph = step as f32 / 20.0;
+            let (bounds, _) = super::island_geometry(morph);
+            let strips = super::island_blur_region(morph);
+            assert!(!strips.is_empty());
+            for strip in strips {
+                assert!(strip.x >= bounds.x && strip.y >= bounds.y);
+                assert!(strip.x + strip.width <= bounds.x + bounds.width + 0.001);
+                assert!(strip.y + strip.height <= bounds.y + bounds.height + 0.001);
+                assert!(strip.y > bounds.y || strip.x > bounds.x);
+            }
+        }
+    }
+
+    #[test]
+    fn surfaces_use_the_active_cosmic_palette_in_both_modes() {
+        use cosmic::iced::{Background, Color};
+        let mut custom = cosmic::Theme::light().cosmic().clone();
+        custom.corner_radii.radius_s = [3.0; 4];
+        for mut theme in [
+            cosmic::Theme::light(),
+            cosmic::Theme::dark(),
+            cosmic::Theme::custom(std::sync::Arc::new(custom)),
+        ] {
+            for transparent in [false, true] {
+                theme.transparent = transparent;
+                let palette = theme.cosmic();
+                let island = super::island_capsule_style(23.0)(&theme);
+                let card = crate::widgets::card_default(&theme);
+                for (style, layer) in [
+                    (island, palette.background(transparent)),
+                    (card, palette.primary(transparent)),
+                ] {
+                    assert_eq!(style.background, Some(Background::Color(Color::from(layer.base))));
+                    assert_eq!(style.text_color, Some(Color::from(layer.on)));
+                }
+                assert_eq!(card.border.radius, palette.corner_radii.radius_s.into());
+            }
+        }
+    }
 
     #[test]
     fn clipboard_is_private_by_default_and_sms_requires_a_connected_device() {

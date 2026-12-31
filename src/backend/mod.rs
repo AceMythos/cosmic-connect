@@ -772,6 +772,11 @@ impl KdeConnectBackend {
         // PlayerInfo stores milliseconds as i64 for the UI.
         let length: i32 = proxy.get_property("length").await.ok().unwrap_or_default();
         let position: i32 = proxy.get_property("position").await.ok().unwrap_or_default();
+        let album_art_path: String = proxy
+            .get_property("albumArtPath")
+            .await
+            .ok()
+            .unwrap_or_default();
 
         Some(PlayerInfo {
             player: proxy.get_property("player").await.ok().unwrap_or_default(),
@@ -784,6 +789,7 @@ impl KdeConnectBackend {
             position: i64::from(position),
             volume: proxy.get_property("volume").await.ok().unwrap_or_default(),
             player_list: proxy.get_property("playerList").await.ok().unwrap_or_default(),
+            album_art_path,
         })
     }
 

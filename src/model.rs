@@ -233,6 +233,9 @@ pub struct PlayerInfo {
     pub position: i64,
     pub volume: i32,
     pub player_list: Vec<String>,
+    /// Local cached path of the current track's album art supplied by the
+    /// daemon, or empty when none is available.
+    pub album_art_path: String,
 }
 
 #[derive(Debug, Clone)]
