@@ -1,5 +1,5 @@
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-![Version](https://img.shields.io/badge/version-3.0.0-blue)
+![Version](https://img.shields.io/badge/version-2.5.0-blue)
 ![Rust](https://img.shields.io/badge/rust-1.70+-orange)
 
 # cosmic-connect
@@ -13,35 +13,40 @@ Star the repo if you use it.
 <table>
   <tr>
     <td><b>Applet in the panel</b></td>
-    <td><b>Popup with status, quick actions, notifications, and sharing</b></td>
+    <td><b>Popup with status, quick actions, notifications, and Text sharing</b></td>
+    <td><b>File sharing with PC folder access</b></td>
   </tr>
   <tr>
     <td><a href="screenshots/panel.jpeg"><img src="screenshots/panel.jpeg" width="250"></a></td>
-    <td><a href="screenshots/popup.jpeg"><img src="screenshots/popup.jpeg" width="250" alt="COSMIC Connect v3 popup with device header, now-playing seek slider, quick actions, notifications, and sharing"></a></td>
+    <td><a href="screenshots/popup-text.png"><img src="screenshots/popup-text.png" width="250" alt="COSMIC Connect popup with device header, quick actions, notifications, and Text sharing"></a></td>
+    <td><a href="screenshots/popup-files.png"><img src="screenshots/popup-files.png" width="250" alt="COSMIC Connect File tab with Screenshot, Choose files, and PC folder access"></a></td>
   </tr>
 </table>
 
 ## Features
 
-- View paired devices with reachability, battery, cellular network, and signal
-- Switch between a detailed panel readout and an icon-only panel view
-- Switch between paired devices from the popup
+- Show status, battery, cellular network, and signal for the selected device
+- Switch between a detailed panel readout and a compact icon-only panel
+- Open the paired phone in KDE Connect Messages
 - Ring or ping your phone to find it
 - See now-playing media info
 - Drag the now-playing slider to seek on your phone
 - Expand, dismiss, and reply to phone notifications
-- Send clipboard text, files, text snippets, and URLs
+- Share from Send tabs for text, URLs, and files
 - Drop local files on the panel icon, review the destination, and confirm the send
-- Choose **File → Take a screenshot** to capture and review an image through the desktop portal
+- Click **Screenshot** in the File tab to capture and review an image through the desktop portal
+- Allow the phone PC folder access and revoke all folder access from the File tab
 - Check outgoing progress and retry from **Device details** during the current session
 - See recent incoming and missed calls, and open the paired phone in KDE Connect SMS
-- Control clipboard previews in **Device details → Panel** (hidden by default)
+- Control clipboard alert previews, compact panel, and fallback floating island in **Device details → Panel**
 - Receive files with transfer progress and open them
 - Browse device files over SFTP
 - Accept pairing requests and unpair with confirmation
 
-Phone actions use the KDE Connect daemon over D-Bus. You need KDE Connect on both ends.
-Hiding clipboard previews affects applet alerts only. KDE Connect controls clipboard synchronization.
+The fallback floating island stays on standby when COSMIC Live Alerts is active, so
+alerts are not shown twice. Phone actions use the KDE Connect daemon over D-Bus. You
+need KDE Connect on both ends. Hiding clipboard previews affects applet alerts only.
+KDE Connect controls clipboard synchronization.
 
 ## Install
 
@@ -99,7 +104,7 @@ The patched share plugin exposes the following progress signals:
 | `transferProgress` | `transferId, bytesTransferred, totalBytes, percent` |
 | `transferFinished` | `transferId, url` |
 | `transferFailed` | `transferId, errorCode, errorString` |
-| `uploadStatus` | `id, sent, total, state` |
+| `uploadStatus` | `id, sent, total, state, name` (4-arg form also accepted) |
 
 Outgoing LAN progress requires `shareTracked(url, id)` from fork commit `748fa11cf`
 or later. **Sent** means the laptop finished writing the upload. The phone does
